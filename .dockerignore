@@ -1,0 +1,11 @@
+node_modules
+.git
+.env
+.env.*
+.alchemy
+data
+tests
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+README.md

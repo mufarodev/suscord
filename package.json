@@ -1,0 +1,29 @@
+{
+  "name": "suscord",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun run --watch src/main.ts",
+    "start": "bun run src/main.ts",
+    "lint": "oxlint",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "alchemy:plan": "bun x alchemy plan",
+    "alchemy:deploy": "bun x alchemy deploy",
+    "alchemy:destroy": "bun x alchemy destroy"
+  },
+  "dependencies": {
+    "@alchemy.run/docker": "2.0.0-beta.88",
+    "@effect/platform-bun": "4.2.1",
+    "alchemy": "2.0.0-beta.88",
+    "discord.js": "^14.28.1",
+    "effect": "4.2.1"
+  },
+  "devDependencies": {
+    "@oxlint/plugins": "1.97.0",
+    "@types/bun": "^1.3.14",
+    "oxlint": "1.97.0",
+    "typescript": "^5.9.3"
+  }
+}

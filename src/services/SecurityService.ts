@@ -1,0 +1,451 @@
+import {
+  Colors,
+  type ContainerBuilder,
+  type Guild,
+  type GuildMember,
+  GuildMemberFlags,
+  MessageFlags,
+  type PartialGuildMember,
+  PermissionFlagsBits,
+} from "discord.js";
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { AppConfig } from "../config.ts";
+import { DiscordApiError } from "../domain/errors.ts";
+import {
+  evaluateTrust,
+  shouldFetchMessageCount,
+  type TrustEvaluation,
+  type TrustPolicy,
+} from "../domain/trust.ts";
+import { logContainer } from "../ui/components.ts";
+import { MessageCountService } from "./MessageCountService.ts";
+
+const NEW_ALT_ALERT_THRESHOLD_DAYS = 7;
+const MS_PER_DAY = 86_400_000;
+const MESSAGE_RECHECK_COOLDOWN_MS = 5 * 60 * 1000;
+const TIME_RECHECK_CAP_MS = 60 * 60 * 1000;
+const MAX_COOLDOWN_ENTRIES = 10_000;
+
+const isStaffMember = (member: GuildMember): boolean =>
+  member.permissions.has(PermissionFlagsBits.Administrator) ||
+  member.permissions.has(PermissionFlagsBits.ManageMessages) ||
+  member.permissions.has(PermissionFlagsBits.ModerateMembers);
+
+const isHardDisqualified = (member: GuildMember, policy: TrustPolicy, nowMs: number): boolean =>
+  (policy.revokedRoleId !== null && member.roles.cache.has(policy.revokedRoleId)) ||
+  member.pending === true ||
+  (member.communicationDisabledUntilTimestamp !== null &&
+    member.communicationDisabledUntilTimestamp > nowMs) ||
+  member.flags.has(GuildMemberFlags.AutomodQuarantinedUsernameOrGuildNickname) ||
+  member.flags.has(GuildMemberFlags.AutoModQuarantinedGuildTag);
+
+const extractEvaluationBase = (member: GuildMember, policy: TrustPolicy, nowMs: number) => ({
+  policy,
+  accountCreatedAtMs: member.user.createdTimestamp,
+  joinedServerAtMs: member.joinedTimestamp,
+  isServerBooster: member.premiumSinceTimestamp !== null,
+  isPendingScreening: member.pending === true,
+  isTimedOut:
+    member.communicationDisabledUntilTimestamp !== null &&
+    member.communicationDisabledUntilTimestamp > nowMs,
+  isAutomodQuarantined:
+    member.flags.has(GuildMemberFlags.AutomodQuarantinedUsernameOrGuildNickname) ||
+    member.flags.has(GuildMemberFlags.AutoModQuarantinedGuildTag),
+  didRejoin: member.flags.has(GuildMemberFlags.DidRejoin),
+  roleIds: [...member.roles.cache.keys()],
+  nowMs,
+});
+
+const sendModLog = Effect.fn("SecurityService.sendModLog")(function* (
+  guild: Guild,
+  logChannelId: string | null,
+  container: ContainerBuilder,
+) {
+  if (!logChannelId) return;
+  yield* Effect.tryPromise({
+    try: async () => {
+      const channel = await guild.channels.fetch(logChannelId);
+      if (channel?.isTextBased() && "send" in channel) {
+        await channel.send({
+          components: [container],
+          flags: MessageFlags.IsComponentsV2,
+        });
+      }
+    },
+    catch: (cause) =>
+      new DiscordApiError({
+        operation: "sendModLog",
+        cause,
+      }),
+  }).pipe(
+    Effect.catch((err) =>
+      Effect.logWarning(`Failed to post mod log in guild ${guild.id}: ${String(err.cause)}`),
+    ),
+  );
+});
+
+const ensureRole = (member: GuildMember, roleId: string, reason: string) =>
+  Effect.tryPromise({
+    try: async () => {
+      if (!member.roles.cache.has(roleId)) {
+        await member.roles.add(roleId, reason);
+        return true;
+      }
+      return false;
+    },
+    catch: (cause) =>
+      new DiscordApiError({
+        operation: "member.roles.add",
+        cause,
+      }),
+  });
+
+const removeRole = (member: GuildMember, roleId: string, reason: string) =>
+  Effect.tryPromise({
+    try: async () => {
+      if (member.roles.cache.has(roleId)) {
+        await member.roles.remove(roleId, reason);
+        return true;
+      }
+      return false;
+    },
+    catch: (cause) =>
+      new DiscordApiError({
+        operation: "member.roles.remove",
+        cause,
+      }),
+  });
+
+export class SecurityService extends Context.Service<
+  SecurityService,
+  {
+    readonly policy: TrustPolicy;
+    readonly evaluateMember: (
+      member: GuildMember,
+      options?: { readonly includeMessageCount?: boolean; readonly bypassCache?: boolean },
+    ) => Effect.Effect<TrustEvaluation>;
+    readonly syncMemberJIT: (
+      member: GuildMember,
+      options?: { readonly force?: boolean },
+    ) => Effect.Effect<"promoted" | "demoted" | "unchanged", DiscordApiError>;
+    readonly handleMemberAdd: (member: GuildMember) => Effect.Effect<void, DiscordApiError>;
+    readonly handleMemberUpdate: (
+      oldMember: GuildMember | PartialGuildMember,
+      newMember: GuildMember,
+    ) => Effect.Effect<void, DiscordApiError>;
+    readonly grantTrust: (input: {
+      readonly member: GuildMember;
+      readonly actorId: string;
+      readonly reason: string | null;
+    }) => Effect.Effect<void, DiscordApiError>;
+    readonly revokeTrust: (input: {
+      readonly member: GuildMember;
+      readonly actorId: string;
+      readonly reason: string | null;
+    }) => Effect.Effect<void, DiscordApiError>;
+    readonly resetTrust: (input: {
+      readonly member: GuildMember;
+      readonly actorId: string;
+    }) => Effect.Effect<TrustEvaluation, DiscordApiError>;
+  }
+>()("suscord/services/SecurityService") {
+  static readonly layer = Layer.effect(
+    SecurityService,
+    Effect.gen(function* () {
+      const config = yield* AppConfig;
+      const messageCounts = yield* MessageCountService;
+      const policy = config.policy;
+      const recheckAfter = new Map<string, number>();
+
+      const setCooldown = (key: string, untilMs: number) => {
+        if (recheckAfter.size >= MAX_COOLDOWN_ENTRIES) {
+          const oldestKey = recheckAfter.keys().next().value;
+          if (oldestKey !== undefined) recheckAfter.delete(oldestKey);
+        }
+        recheckAfter.set(key, untilMs);
+      };
+
+      const fetchMessageCountSafe = (guildId: string, userId: string, bypassCache: boolean) =>
+        messageCounts.getAuthorMessageCount(guildId, userId, bypassCache).pipe(
+          Effect.catch((err) =>
+            Effect.logWarning(
+              `Message count lookup failed for ${userId} in ${guildId}: ${err.reason}`,
+            ).pipe(Effect.as(null)),
+          ),
+        );
+
+      const evaluateMember = Effect.fn("SecurityService.evaluateMember")(function* (
+        member: GuildMember,
+        options?: { readonly includeMessageCount?: boolean; readonly bypassCache?: boolean },
+      ) {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const base = extractEvaluationBase(member, policy, nowMs);
+
+        const needCount =
+          policy.minMessages > 0 &&
+          (options?.includeMessageCount === true || shouldFetchMessageCount(base));
+
+        const messageCount = needCount
+          ? yield* fetchMessageCountSafe(
+              member.guild.id,
+              member.id,
+              options?.bypassCache === true,
+            )
+          : null;
+
+        return evaluateTrust({
+          ...base,
+          messageCount,
+        });
+      });
+
+      const syncMemberJIT = Effect.fn("SecurityService.syncMemberJIT")(function* (
+        member: GuildMember,
+        options?: { readonly force?: boolean },
+      ) {
+        if (member.user.bot || isStaffMember(member)) {
+          return "unchanged" as const;
+        }
+
+        const nowMs = yield* Clock.currentTimeMillis;
+        const key = `${member.guild.id}:${member.id}`;
+        const hasTrustedRole = member.roles.cache.has(policy.trustedRoleId);
+
+        if (hasTrustedRole && !isHardDisqualified(member, policy, nowMs)) {
+          return "unchanged" as const;
+        }
+
+        if (!hasTrustedRole && options?.force !== true) {
+          const nextCheck = recheckAfter.get(key);
+          if (nextCheck !== undefined && nowMs < nextCheck) {
+            return "unchanged" as const;
+          }
+        }
+
+        const evaluation = yield* evaluateMember(member, {
+          bypassCache: options?.force === true,
+        });
+
+        if (evaluation.isTrusted && !hasTrustedRole) {
+          const added = yield* ensureRole(
+            member,
+            policy.trustedRoleId,
+            `Suscord: ${evaluation.reason}`,
+          );
+          recheckAfter.delete(key);
+          if (!added) return "unchanged" as const;
+
+          const fields: Array<readonly [string, string]> = [
+            ["Rule", evaluation.reason],
+            ["Account Age", `${evaluation.factors.accountAgeDays}d`],
+            ["Server Tenure", `${evaluation.factors.serverTenureDays}d`],
+          ];
+          if (evaluation.factors.messageCount !== null) {
+            fields.push(["Messages", String(evaluation.factors.messageCount)]);
+          }
+
+          yield* sendModLog(
+            member.guild,
+            policy.logChannelId,
+            logContainer({
+              accentColor: Colors.Green,
+              title: "Member Granted Trusted Role",
+              summary: `<@${member.id}> (\`${member.user.tag}\`) received <@&${policy.trustedRoleId}>.`,
+              fields,
+              timestampMs: nowMs,
+            }),
+          );
+          return "promoted" as const;
+        }
+
+        if (!evaluation.isTrusted && hasTrustedRole && evaluation.disqualifiers.length > 0) {
+          const removed = yield* removeRole(
+            member,
+            policy.trustedRoleId,
+            `Suscord: ${evaluation.reason}`,
+          );
+          if (!removed) return "unchanged" as const;
+
+          yield* sendModLog(
+            member.guild,
+            policy.logChannelId,
+            logContainer({
+              accentColor: Colors.Orange,
+              title: "Trusted Role Removed",
+              summary: `<@${member.id}> (\`${member.user.tag}\`) lost <@&${policy.trustedRoleId}>.`,
+              fields: [["Reason", evaluation.reason]],
+              timestampMs: nowMs,
+            }),
+          );
+          return "demoted" as const;
+        }
+
+        if (!evaluation.isTrusted) {
+          const nextMs =
+            evaluation.nextEligibleAtMs !== null
+              ? Math.min(evaluation.nextEligibleAtMs, nowMs + TIME_RECHECK_CAP_MS)
+              : nowMs + MESSAGE_RECHECK_COOLDOWN_MS;
+          setCooldown(key, Math.max(nowMs + 30_000, nextMs));
+        }
+
+        return "unchanged" as const;
+      });
+
+      const handleMemberAdd = Effect.fn("SecurityService.handleMemberAdd")(function* (
+        member: GuildMember,
+      ) {
+        if (member.user.bot) return;
+
+        const nowMs = yield* Clock.currentTimeMillis;
+        const accountAgeDays = (nowMs - member.user.createdTimestamp) / MS_PER_DAY;
+
+        if (accountAgeDays < NEW_ALT_ALERT_THRESHOLD_DAYS) {
+          yield* sendModLog(
+            member.guild,
+            policy.logChannelId,
+            logContainer({
+              accentColor: Colors.Yellow,
+              title: "New / Potential Alt Account Joined",
+              summary: `<@${member.id}> (\`${member.user.tag}\`) joined with a very new Discord account.`,
+              fields: [
+                ["Account Age", `${accountAgeDays.toFixed(1)} days`],
+                ["Rejoined Before", member.flags.has(GuildMemberFlags.DidRejoin) ? "Yes" : "No"],
+              ],
+              timestampMs: nowMs,
+            }),
+          );
+        }
+
+        yield* syncMemberJIT(member, { force: true });
+      });
+
+      const handleMemberUpdate = Effect.fn("SecurityService.handleMemberUpdate")(function* (
+        oldMember: GuildMember | PartialGuildMember,
+        newMember: GuildMember,
+      ) {
+        if (newMember.user.bot) return;
+
+        const relevantChange =
+          oldMember.pending !== newMember.pending ||
+          oldMember.premiumSinceTimestamp !== newMember.premiumSinceTimestamp ||
+          oldMember.communicationDisabledUntilTimestamp !==
+            newMember.communicationDisabledUntilTimestamp ||
+          oldMember.flags.bitfield !== newMember.flags.bitfield ||
+          oldMember.roles.cache.size !== newMember.roles.cache.size;
+
+        if (!relevantChange) return;
+        recheckAfter.delete(`${newMember.guild.id}:${newMember.id}`);
+        yield* syncMemberJIT(newMember, { force: true });
+      });
+
+      const grantTrust = Effect.fn("SecurityService.grantTrust")(function* ({
+        member,
+        actorId,
+        reason,
+      }: {
+        readonly member: GuildMember;
+        readonly actorId: string;
+        readonly reason: string | null;
+      }) {
+        const nowMs = yield* Clock.currentTimeMillis;
+        if (policy.revokedRoleId) {
+          yield* removeRole(
+            member,
+            policy.revokedRoleId,
+            `Suscord: manually vouched by ${actorId}`,
+          );
+        }
+        yield* ensureRole(
+          member,
+          policy.trustedRoleId,
+          `Suscord: manually vouched by ${actorId}${reason ? ` (${reason})` : ""}`,
+        );
+        recheckAfter.delete(`${member.guild.id}:${member.id}`);
+
+        yield* sendModLog(
+          member.guild,
+          policy.logChannelId,
+          logContainer({
+            accentColor: Colors.Green,
+            title: "Trust Manually Granted",
+            summary: `<@${member.id}> was granted <@&${policy.trustedRoleId}> by <@${actorId}>.`,
+            fields: [["Reason", reason ?? "No reason provided"]],
+            timestampMs: nowMs,
+          }),
+        );
+      });
+
+      const revokeTrust = Effect.fn("SecurityService.revokeTrust")(function* ({
+        member,
+        actorId,
+        reason,
+      }: {
+        readonly member: GuildMember;
+        readonly actorId: string;
+        readonly reason: string | null;
+      }) {
+        const nowMs = yield* Clock.currentTimeMillis;
+        yield* removeRole(
+          member,
+          policy.trustedRoleId,
+          `Suscord: trust revoked by ${actorId}${reason ? ` (${reason})` : ""}`,
+        );
+        if (policy.revokedRoleId) {
+          yield* ensureRole(
+            member,
+            policy.revokedRoleId,
+            `Suscord: trust revoked by ${actorId}${reason ? ` (${reason})` : ""}`,
+          );
+        }
+        recheckAfter.delete(`${member.guild.id}:${member.id}`);
+
+        yield* sendModLog(
+          member.guild,
+          policy.logChannelId,
+          logContainer({
+            accentColor: Colors.Red,
+            title: "Trust Revoked",
+            summary: policy.revokedRoleId
+              ? `<@${member.id}> lost <@&${policy.trustedRoleId}> and was assigned <@&${policy.revokedRoleId}> by <@${actorId}>.`
+              : `<@${member.id}> lost <@&${policy.trustedRoleId}> via <@${actorId}> (set REVOKED_ROLE_ID to permanently block auto-promotion).`,
+            fields: [["Reason", reason ?? "No reason provided"]],
+            timestampMs: nowMs,
+          }),
+        );
+      });
+
+      const resetTrust = Effect.fn("SecurityService.resetTrust")(function* ({
+        member,
+        actorId,
+      }: {
+        readonly member: GuildMember;
+        readonly actorId: string;
+      }) {
+        if (policy.revokedRoleId) {
+          yield* removeRole(
+            member,
+            policy.revokedRoleId,
+            `Suscord: trust override reset by ${actorId}`,
+          );
+        }
+        recheckAfter.delete(`${member.guild.id}:${member.id}`);
+        yield* syncMemberJIT(member, { force: true });
+        return yield* evaluateMember(member, { includeMessageCount: true, bypassCache: true });
+      });
+
+      return SecurityService.of({
+        policy,
+        evaluateMember,
+        syncMemberJIT,
+        handleMemberAdd,
+        handleMemberUpdate,
+        grantTrust,
+        revokeTrust,
+        resetTrust,
+      });
+    }),
+  );
+}

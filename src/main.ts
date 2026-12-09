@@ -1,0 +1,170 @@
+import * as BunRuntime from "@effect/platform-bun/BunRuntime";
+import {
+  Events,
+  type GuildMember,
+  type Interaction,
+  type Message,
+  type PartialGuildMember,
+  type VoiceState,
+} from "discord.js";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import {
+  handleButtonInteraction,
+  handleSlashCommand,
+  registerSlashCommands,
+} from "./commands/index.ts";
+import { AppConfig } from "./config.ts";
+import { AutoModService } from "./services/AutoModService.ts";
+import { DiscordClient } from "./services/DiscordClient.ts";
+import { MessageCountService } from "./services/MessageCountService.ts";
+import { SecurityService } from "./services/SecurityService.ts";
+
+const DiscordLayer = DiscordClient.layer.pipe(Layer.provide(AppConfig.layer));
+const MessageCountLayer = MessageCountService.layer.pipe(Layer.provide(DiscordLayer));
+const SecurityLayer = SecurityService.layer.pipe(
+  Layer.provide(Layer.merge(AppConfig.layer, MessageCountLayer)),
+);
+
+const AppLayer = Layer.mergeAll(
+  AppConfig.layer,
+  DiscordLayer,
+  MessageCountLayer,
+  AutoModService.layer,
+  SecurityLayer,
+);
+
+const program = Effect.gen(function* () {
+  const config = yield* AppConfig;
+  const { client } = yield* DiscordClient;
+  const security = yield* SecurityService;
+  const autoMod = yield* AutoModService;
+
+  const services = yield* Effect.context<
+    AppConfig | MessageCountService | SecurityService | AutoModService
+  >();
+  const runFork = Effect.runForkWith(services);
+
+  yield* registerSlashCommands.pipe(
+    Effect.catch((err) =>
+      Effect.logError(`Failed to register slash commands: ${String(err.cause)}`),
+    ),
+  );
+
+  if (Option.isSome(config.guildId)) {
+    const guild = client.guilds.cache.get(config.guildId.value);
+    if (guild) {
+      yield* autoMod
+        .syncUntrustedLinkRule(guild, config.policy)
+        .pipe(
+          Effect.catch((err) => Effect.logWarning(`Startup AutoMod sync failed: ${err.reason}`)),
+        );
+    }
+  }
+
+  yield* Effect.acquireRelease(
+    Effect.sync(() => {
+      const onMessageCreate = (message: Message) => {
+        if (!message.guild || !message.member || message.author.bot) return;
+        runFork(
+          security.syncMemberJIT(message.member).pipe(
+            Effect.catch((err) =>
+              Effect.logWarning(
+                `JIT sync error on MessageCreate (${message.author.id}): ${String(err)}`,
+              ),
+            ),
+          ),
+        );
+      };
+
+      const onVoiceStateUpdate = (_oldState: VoiceState, newState: VoiceState) => {
+        if (!newState.channelId || !newState.member || newState.member.user.bot) return;
+        runFork(
+          security.syncMemberJIT(newState.member).pipe(
+            Effect.catch((err) =>
+              Effect.logWarning(
+                `JIT sync error on VoiceStateUpdate (${newState.member?.id}): ${String(err)}`,
+              ),
+            ),
+          ),
+        );
+      };
+
+      const onGuildMemberAdd = (member: GuildMember) => {
+        runFork(
+          security.handleMemberAdd(member).pipe(
+            Effect.catch((err) =>
+              Effect.logError(`Error handling GuildMemberAdd (${member.id}): ${String(err)}`),
+            ),
+          ),
+        );
+      };
+
+      const onGuildMemberUpdate = (
+        oldMember: GuildMember | PartialGuildMember,
+        newMember: GuildMember,
+      ) => {
+        runFork(
+          security.handleMemberUpdate(oldMember, newMember).pipe(
+            Effect.catch((err) =>
+              Effect.logError(`Error handling GuildMemberUpdate (${newMember.id}): ${String(err)}`),
+            ),
+          ),
+        );
+      };
+
+      const onInteractionCreate = (interaction: Interaction) => {
+        if (interaction.isChatInputCommand()) {
+          runFork(
+            handleSlashCommand(interaction).pipe(
+              Effect.catch((err) =>
+                Effect.logError(
+                  `Error handling command /${interaction.commandName}: ${String(err)}`,
+                ),
+              ),
+            ),
+          );
+          return;
+        }
+
+        if (interaction.isButton()) {
+          runFork(
+            handleButtonInteraction(interaction).pipe(
+              Effect.catch((err) =>
+                Effect.logError(`Error handling button ${interaction.customId}: ${String(err)}`),
+              ),
+            ),
+          );
+        }
+      };
+
+      client.on(Events.MessageCreate, onMessageCreate);
+      client.on(Events.VoiceStateUpdate, onVoiceStateUpdate);
+      client.on(Events.GuildMemberAdd, onGuildMemberAdd);
+      client.on(Events.GuildMemberUpdate, onGuildMemberUpdate);
+      client.on(Events.InteractionCreate, onInteractionCreate);
+
+      return {
+        onMessageCreate,
+        onVoiceStateUpdate,
+        onGuildMemberAdd,
+        onGuildMemberUpdate,
+        onInteractionCreate,
+      };
+    }),
+    (handlers) =>
+      Effect.sync(() => {
+        client.off(Events.MessageCreate, handlers.onMessageCreate);
+        client.off(Events.VoiceStateUpdate, handlers.onVoiceStateUpdate);
+        client.off(Events.GuildMemberAdd, handlers.onGuildMemberAdd);
+        client.off(Events.GuildMemberUpdate, handlers.onGuildMemberUpdate);
+        client.off(Events.InteractionCreate, handlers.onInteractionCreate);
+      }),
+  );
+
+  yield* Effect.logInfo("Suscord is online (stateless JIT mode). Press Ctrl+C to stop.");
+  yield* Effect.never;
+}).pipe(Effect.scoped, Effect.provide(AppLayer));
+
+BunRuntime.runMain(program);
