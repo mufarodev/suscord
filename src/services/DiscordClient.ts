@@ -23,6 +23,7 @@ export class DiscordClient extends Context.Service<
             intents: [
               GatewayIntentBits.Guilds,
               GatewayIntentBits.GuildMembers,
+              GatewayIntentBits.GuildInvites,
               GatewayIntentBits.GuildMessages,
               GatewayIntentBits.GuildVoiceStates,
               GatewayIntentBits.AutoModerationConfiguration,

@@ -3,6 +3,7 @@ import {
   Events,
   type GuildMember,
   type Interaction,
+  type Invite,
   type Message,
   type PartialGuildMember,
   type VoiceState,
@@ -18,19 +19,21 @@ import {
 import { AppConfig } from "./config.ts";
 import { AutoModService } from "./services/AutoModService.ts";
 import { DiscordClient } from "./services/DiscordClient.ts";
+import { InviteTrackerService } from "./services/InviteTrackerService.ts";
 import { MessageCountService } from "./services/MessageCountService.ts";
 import { SecurityService } from "./services/SecurityService.ts";
 
 const DiscordLayer = DiscordClient.layer.pipe(Layer.provide(AppConfig.layer));
 const MessageCountLayer = MessageCountService.layer.pipe(Layer.provide(DiscordLayer));
 const SecurityLayer = SecurityService.layer.pipe(
-  Layer.provide(Layer.merge(AppConfig.layer, MessageCountLayer)),
+  Layer.provide(Layer.mergeAll(AppConfig.layer, MessageCountLayer, InviteTrackerService.layer)),
 );
 
 const AppLayer = Layer.mergeAll(
   AppConfig.layer,
   DiscordLayer,
   MessageCountLayer,
+  InviteTrackerService.layer,
   AutoModService.layer,
   SecurityLayer,
 );
@@ -40,9 +43,10 @@ const program = Effect.gen(function* () {
   const { client } = yield* DiscordClient;
   const security = yield* SecurityService;
   const autoMod = yield* AutoModService;
+  const inviteTracker = yield* InviteTrackerService;
 
   const services = yield* Effect.context<
-    AppConfig | MessageCountService | SecurityService | AutoModService
+    AppConfig | MessageCountService | InviteTrackerService | SecurityService | AutoModService
   >();
   const runFork = Effect.runForkWith(services);
 
@@ -50,6 +54,12 @@ const program = Effect.gen(function* () {
     Effect.catch((err) =>
       Effect.logError(`Failed to register slash commands: ${String(err.cause)}`),
     ),
+  );
+
+  yield* Effect.forEach(
+    [...client.guilds.cache.values()],
+    (guild) => inviteTracker.primeGuild(guild),
+    { concurrency: 2 },
   );
 
   if (Option.isSome(config.guildId)) {
@@ -114,6 +124,14 @@ const program = Effect.gen(function* () {
         );
       };
 
+      const onInviteCreate = (invite: Invite) => {
+        runFork(inviteTracker.handleInviteCreate(invite));
+      };
+
+      const onInviteDelete = (invite: Invite) => {
+        runFork(inviteTracker.handleInviteDelete(invite));
+      };
+
       const onInteractionCreate = (interaction: Interaction) => {
         if (interaction.isChatInputCommand()) {
           runFork(
@@ -143,6 +161,8 @@ const program = Effect.gen(function* () {
       client.on(Events.VoiceStateUpdate, onVoiceStateUpdate);
       client.on(Events.GuildMemberAdd, onGuildMemberAdd);
       client.on(Events.GuildMemberUpdate, onGuildMemberUpdate);
+      client.on(Events.InviteCreate, onInviteCreate);
+      client.on(Events.InviteDelete, onInviteDelete);
       client.on(Events.InteractionCreate, onInteractionCreate);
 
       return {
@@ -150,6 +170,8 @@ const program = Effect.gen(function* () {
         onVoiceStateUpdate,
         onGuildMemberAdd,
         onGuildMemberUpdate,
+        onInviteCreate,
+        onInviteDelete,
         onInteractionCreate,
       };
     }),
@@ -159,6 +181,8 @@ const program = Effect.gen(function* () {
         client.off(Events.VoiceStateUpdate, handlers.onVoiceStateUpdate);
         client.off(Events.GuildMemberAdd, handlers.onGuildMemberAdd);
         client.off(Events.GuildMemberUpdate, handlers.onGuildMemberUpdate);
+        client.off(Events.InviteCreate, handlers.onInviteCreate);
+        client.off(Events.InviteDelete, handlers.onInviteDelete);
         client.off(Events.InteractionCreate, handlers.onInteractionCreate);
       }),
   );

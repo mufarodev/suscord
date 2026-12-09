@@ -19,6 +19,7 @@ export interface TrustPolicy {
   readonly minBoosterAccountAgeDays: number;
   readonly autoModEnabled: boolean;
   readonly allowedDomains: ReadonlyArray<string>;
+  readonly presetAvatarHashes: ReadonlyArray<string>;
 }
 
 export interface TrustEvaluationInput {

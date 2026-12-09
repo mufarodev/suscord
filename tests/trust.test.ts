@@ -23,6 +23,7 @@ const basePolicy: TrustPolicy = {
   minBoosterAccountAgeDays: 7,
   autoModEnabled: true,
   allowedDomains: DEFAULT_ALLOWED_DOMAINS,
+  presetAvatarHashes: [],
 };
 
 const baseInput = (overrides: Partial<TrustEvaluationInput> = {}): TrustEvaluationInput => ({

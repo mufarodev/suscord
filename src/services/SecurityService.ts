@@ -13,6 +13,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { AppConfig } from "../config.ts";
+import { analyzeJoinSignals } from "../domain/altDetection.ts";
 import { DiscordApiError } from "../domain/errors.ts";
 import {
   evaluateTrust,
@@ -21,13 +22,15 @@ import {
   type TrustPolicy,
 } from "../domain/trust.ts";
 import { logContainer } from "../ui/components.ts";
+import { InviteTrackerService } from "./InviteTrackerService.ts";
 import { MessageCountService } from "./MessageCountService.ts";
 
-const NEW_ALT_ALERT_THRESHOLD_DAYS = 7;
 const MS_PER_DAY = 86_400_000;
 const MESSAGE_RECHECK_COOLDOWN_MS = 5 * 60 * 1000;
 const TIME_RECHECK_CAP_MS = 60 * 60 * 1000;
 const MAX_COOLDOWN_ENTRIES = 10_000;
+const AVATAR_CLUSTER_WINDOW_MS = 24 * 60 * 60 * 1000;
+const MAX_AVATAR_CLUSTER_HASHES = 500;
 
 const isStaffMember = (member: GuildMember): boolean =>
   member.permissions.has(PermissionFlagsBits.Administrator) ||
@@ -157,8 +160,35 @@ export class SecurityService extends Context.Service<
     Effect.gen(function* () {
       const config = yield* AppConfig;
       const messageCounts = yield* MessageCountService;
+      const inviteTracker = yield* InviteTrackerService;
       const policy = config.policy;
       const recheckAfter = new Map<string, number>();
+      const recentJoinAvatars = new Map<
+        string,
+        Array<{ readonly userId: string; readonly joinedAtMs: number }>
+      >();
+
+      const recordAndFindSharedAvatar = (
+        guildId: string,
+        userId: string,
+        avatarHash: string | null,
+        nowMs: number,
+      ): ReadonlyArray<string> => {
+        if (avatarHash === null) return [];
+        const key = `${guildId}:${avatarHash.toLowerCase()}`;
+        const cutoff = nowMs - AVATAR_CLUSTER_WINDOW_MS;
+        const existing = (recentJoinAvatars.get(key) ?? []).filter(
+          (entry) => entry.joinedAtMs >= cutoff && entry.userId !== userId,
+        );
+        const sharedUserIds = existing.map((entry) => entry.userId);
+        existing.push({ userId, joinedAtMs: nowMs });
+        if (!recentJoinAvatars.has(key) && recentJoinAvatars.size >= MAX_AVATAR_CLUSTER_HASHES) {
+          const oldestKey = recentJoinAvatars.keys().next().value;
+          if (oldestKey !== undefined) recentJoinAvatars.delete(oldestKey);
+        }
+        recentJoinAvatars.set(key, existing);
+        return sharedUserIds;
+      };
 
       const setCooldown = (key: string, untilMs: number) => {
         if (recheckAfter.size >= MAX_COOLDOWN_ENTRIES) {
@@ -299,21 +329,80 @@ export class SecurityService extends Context.Service<
       ) {
         if (member.user.bot) return;
 
-        const nowMs = yield* Clock.currentTimeMillis;
-        const accountAgeDays = (nowMs - member.user.createdTimestamp) / MS_PER_DAY;
+        const [nowMs, joinInvite] = yield* Effect.all([
+          Clock.currentTimeMillis,
+          inviteTracker.resolveJoinInvite(member.guild),
+        ]);
 
-        if (accountAgeDays < NEW_ALT_ALERT_THRESHOLD_DAYS) {
+        const accountAgeDays = Math.max(0, (nowMs - member.user.createdTimestamp) / MS_PER_DAY);
+        const avatarHash = member.user.avatar;
+        const sharedAvatarUserIds = recordAndFindSharedAvatar(
+          member.guild.id,
+          member.id,
+          avatarHash,
+          nowMs,
+        );
+
+        const report = analyzeJoinSignals({
+          accountAgeDays,
+          avatarHash,
+          presetAvatarHashes: policy.presetAvatarHashes,
+          sharedAvatarUserIds,
+          didRejoin: member.flags.has(GuildMemberFlags.DidRejoin),
+          username: member.user.username,
+          globalName: member.user.globalName,
+          publicFlagsBitfield: member.user.flags?.bitfield ?? 0,
+          hasAvatarDecoration: member.user.avatarDecorationData !== null,
+          inviteCode: joinInvite?.code ?? null,
+          recentJoinsOnInvite: joinInvite?.recentJoinsOnInvite ?? 0,
+        });
+
+        if (report.suspicious) {
+          const accentColor =
+            report.riskLevel === "high"
+              ? Colors.Red
+              : report.riskLevel === "medium"
+                ? Colors.Orange
+                : Colors.Yellow;
+
+          const fields: Array<readonly [string, string]> = [
+            ["Risk Level", report.riskLevel.toUpperCase()],
+            ["Account Age", `${accountAgeDays.toFixed(1)} days`],
+            [
+              "Avatar",
+              avatarHash ? `${report.avatarKind} (\`${avatarHash}\`)` : "default (null)",
+            ],
+          ];
+
+          if (joinInvite !== null) {
+            fields.push([
+              "Invite",
+              joinInvite.inviterId
+                ? `\`${joinInvite.code}\` by <@${joinInvite.inviterId}> (${joinInvite.uses} uses)`
+                : `\`${joinInvite.code}\` (${joinInvite.uses} uses)`,
+            ]);
+          }
+
+          fields.push(["Signals", report.signals.map((s) => `• ${s}`).join("\n")]);
+
+          if (sharedAvatarUserIds.length > 0) {
+            fields.push([
+              "Matching Recent Joiners",
+              sharedAvatarUserIds
+                .slice(0, 5)
+                .map((id) => `<@${id}>`)
+                .join(", "),
+            ]);
+          }
+
           yield* sendModLog(
             member.guild,
             policy.logChannelId,
             logContainer({
-              accentColor: Colors.Yellow,
-              title: "New / Potential Alt Account Joined",
-              summary: `<@${member.id}> (\`${member.user.tag}\`) joined with a very new Discord account.`,
-              fields: [
-                ["Account Age", `${accountAgeDays.toFixed(1)} days`],
-                ["Rejoined Before", member.flags.has(GuildMemberFlags.DidRejoin) ? "Yes" : "No"],
-              ],
+              accentColor,
+              title: "Suspicious / Potential Alt Join",
+              summary: `<@${member.id}> (\`${member.user.tag}\`) triggered join alt-detection signals.`,
+              fields,
               timestampMs: nowMs,
             }),
           );

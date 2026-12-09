@@ -73,6 +73,9 @@ export class AppConfig extends Context.Service<
       const autoModEnabled = yield* Config.Boolean("AUTOMOD_ENABLED").pipe(
         Config.withDefault(true),
       );
+      const presetAvatarHashesRaw = yield* Config.String("PRESET_AVATAR_HASHES").pipe(
+        Config.withDefault(""),
+      );
 
       return AppConfig.of({
         discordToken,
@@ -92,6 +95,7 @@ export class AppConfig extends Context.Service<
           minBoosterAccountAgeDays,
           autoModEnabled,
           allowedDomains: parseCsv(allowedDomainsRaw).map(normalizeDomain),
+          presetAvatarHashes: parseCsv(presetAvatarHashesRaw).map((h) => h.toLowerCase()),
         },
       });
     }),
