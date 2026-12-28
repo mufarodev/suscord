@@ -20,6 +20,9 @@ export interface TrustPolicy {
   readonly autoModEnabled: boolean;
   readonly allowedDomains: ReadonlyArray<string>;
   readonly presetAvatarHashes: ReadonlyArray<string>;
+  readonly ocrEnabled: boolean;
+  readonly ocrTimeoutMinutes: number;
+  readonly ocrScanTrustedMembers: boolean;
 }
 
 export interface TrustEvaluationInput {

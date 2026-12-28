@@ -16,9 +16,11 @@
   "dependencies": {
     "@alchemy.run/docker": "2.0.0-beta.88",
     "@effect/platform-bun": "4.2.1",
+    "@tesseract.js-data/eng": "^1.0.0",
     "alchemy": "2.0.0-beta.88",
     "discord.js": "^14.28.1",
-    "effect": "4.2.1"
+    "effect": "4.2.1",
+    "tesseract.js": "^7.0.0"
   },
   "devDependencies": {
     "@oxlint/plugins": "1.97.0",

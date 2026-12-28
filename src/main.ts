@@ -6,6 +6,7 @@ import {
   type Invite,
   type Message,
   type PartialGuildMember,
+  type PartialMessage,
   type VoiceState,
 } from "discord.js";
 import * as Effect from "effect/Effect";
@@ -23,10 +24,12 @@ import { AutoModService } from "./services/AutoModService.ts";
 import { DiscordClient } from "./services/DiscordClient.ts";
 import { InviteTrackerService } from "./services/InviteTrackerService.ts";
 import { MessageCountService } from "./services/MessageCountService.ts";
+import { ScamOcrService } from "./services/ScamOcrService.ts";
 import { SecurityService } from "./services/SecurityService.ts";
 
 const DiscordLayer = DiscordClient.layer.pipe(Layer.provide(AppConfig.layer));
 const MessageCountLayer = MessageCountService.layer.pipe(Layer.provide(DiscordLayer));
+const ScamOcrLayer = ScamOcrService.layer.pipe(Layer.provide(AppConfig.layer));
 const SecurityLayer = SecurityService.layer.pipe(
   Layer.provide(Layer.mergeAll(AppConfig.layer, MessageCountLayer, InviteTrackerService.layer)),
 );
@@ -37,6 +40,7 @@ const AppLayer = Layer.mergeAll(
   MessageCountLayer,
   InviteTrackerService.layer,
   AutoModService.layer,
+  ScamOcrLayer,
   SecurityLayer,
 );
 
@@ -46,9 +50,15 @@ const program = Effect.gen(function* () {
   const security = yield* SecurityService;
   const autoMod = yield* AutoModService;
   const inviteTracker = yield* InviteTrackerService;
+  const scamOcr = yield* ScamOcrService;
 
   const services = yield* Effect.context<
-    AppConfig | MessageCountService | InviteTrackerService | SecurityService | AutoModService
+    | AppConfig
+    | MessageCountService
+    | InviteTrackerService
+    | SecurityService
+    | AutoModService
+    | ScamOcrService
   >();
   const runFork = Effect.runForkWith(services);
 
@@ -82,19 +92,66 @@ const program = Effect.gen(function* () {
   yield* Effect.acquireRelease(
     Effect.sync(() => {
       const onMessageCreate = (message: Message) => {
-        if (!message.guild || !message.member || message.author.bot) return;
-        runFork(
-          security
-            .syncMemberJIT(message.member, {
-              trigger: `MessageCreate (<#${message.channelId}>)`,
-            })
-            .pipe(
-              Effect.catch((err) =>
-                Effect.logWarning(
-                  `JIT sync error on MessageCreate (${message.author.id}): ${String(err)}`,
+        if (!message.guild || message.author.bot) return;
+
+        if (message.member) {
+          runFork(
+            security
+              .syncMemberJIT(message.member, {
+                trigger: `MessageCreate (<#${message.channelId}>)`,
+              })
+              .pipe(
+                Effect.catch((err) =>
+                  Effect.logWarning(
+                    `JIT sync error on MessageCreate (${message.author.id}): ${String(err)}`,
+                  ),
                 ),
               ),
+          );
+        }
+
+        if (config.policy.ocrEnabled) {
+          runFork(
+            scamOcr
+              .scanMessage(message, `MessageCreate (<#${message.channelId}>)`)
+              .pipe(
+                Effect.catch((err) =>
+                  Effect.logWarning(
+                    `OCR scan error on MessageCreate (${message.id}): ${String(err)}`,
+                  ),
+                ),
+              ),
+          );
+        }
+      };
+
+      const onMessageUpdate = (
+        _oldMessage: Message | PartialMessage,
+        newMessage: Message | PartialMessage,
+      ) => {
+        if (!config.policy.ocrEnabled || !newMessage.guild) return;
+        runFork(
+          Effect.gen(function* () {
+            const resolved = newMessage.partial
+              ? yield* Effect.tryPromise({
+                  try: () => newMessage.fetch(),
+                  catch: (cause) => cause,
+                }).pipe(Effect.catch(() => Effect.succeed(null)))
+              : newMessage;
+
+            if (resolved === null || resolved.author.bot) return;
+
+            yield* scamOcr.scanMessage(
+              resolved,
+              `MessageUpdate (<#${resolved.channelId}>)`,
+            );
+          }).pipe(
+            Effect.catch((err) =>
+              Effect.logWarning(
+                `OCR scan error on MessageUpdate (${newMessage.id}): ${String(err)}`,
+              ),
             ),
+          ),
         );
       };
 
@@ -198,6 +255,7 @@ const program = Effect.gen(function* () {
       };
 
       client.on(Events.MessageCreate, onMessageCreate);
+      client.on(Events.MessageUpdate, onMessageUpdate);
       client.on(Events.VoiceStateUpdate, onVoiceStateUpdate);
       client.on(Events.GuildMemberAdd, onGuildMemberAdd);
       client.on(Events.GuildMemberUpdate, onGuildMemberUpdate);
@@ -207,6 +265,7 @@ const program = Effect.gen(function* () {
 
       return {
         onMessageCreate,
+        onMessageUpdate,
         onVoiceStateUpdate,
         onGuildMemberAdd,
         onGuildMemberUpdate,
@@ -218,6 +277,7 @@ const program = Effect.gen(function* () {
     (handlers) =>
       Effect.sync(() => {
         client.off(Events.MessageCreate, handlers.onMessageCreate);
+        client.off(Events.MessageUpdate, handlers.onMessageUpdate);
         client.off(Events.VoiceStateUpdate, handlers.onVoiceStateUpdate);
         client.off(Events.GuildMemberAdd, handlers.onGuildMemberAdd);
         client.off(Events.GuildMemberUpdate, handlers.onGuildMemberUpdate);

@@ -19,17 +19,22 @@ export class DiscordClient extends Context.Service<
 
       const readyClient = yield* Effect.acquireRelease(
         Effect.gen(function* () {
+          const intents: Array<GatewayIntentBits> = [
+            GatewayIntentBits.Guilds,
+            GatewayIntentBits.GuildMembers,
+            GatewayIntentBits.GuildInvites,
+            GatewayIntentBits.GuildMessages,
+            GatewayIntentBits.GuildVoiceStates,
+            GatewayIntentBits.AutoModerationConfiguration,
+            GatewayIntentBits.AutoModerationExecution,
+          ];
+          if (config.policy.ocrEnabled) {
+            intents.push(GatewayIntentBits.MessageContent);
+          }
+
           const client = new Client({
-            intents: [
-              GatewayIntentBits.Guilds,
-              GatewayIntentBits.GuildMembers,
-              GatewayIntentBits.GuildInvites,
-              GatewayIntentBits.GuildMessages,
-              GatewayIntentBits.GuildVoiceStates,
-              GatewayIntentBits.AutoModerationConfiguration,
-              GatewayIntentBits.AutoModerationExecution,
-            ],
-            partials: [Partials.GuildMember],
+            intents,
+            partials: [Partials.GuildMember, Partials.Message, Partials.Channel],
             makeCache: Options.cacheWithLimits({
               ...Options.DefaultMakeCacheSettings,
               MessageManager: 0,

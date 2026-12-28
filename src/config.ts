@@ -76,6 +76,13 @@ export class AppConfig extends Context.Service<
       const presetAvatarHashesRaw = yield* Config.String("PRESET_AVATAR_HASHES").pipe(
         Config.withDefault(""),
       );
+      const ocrEnabled = yield* Config.Boolean("OCR_ENABLED").pipe(Config.withDefault(true));
+      const ocrTimeoutMinutes = yield* Config.Int("OCR_TIMEOUT_MINUTES").pipe(
+        Config.withDefault(60),
+      );
+      const ocrScanTrustedMembers = yield* Config.Boolean("OCR_SCAN_TRUSTED_MEMBERS").pipe(
+        Config.withDefault(true),
+      );
 
       return AppConfig.of({
         discordToken,
@@ -96,6 +103,9 @@ export class AppConfig extends Context.Service<
           autoModEnabled,
           allowedDomains: parseCsv(allowedDomainsRaw).map(normalizeDomain),
           presetAvatarHashes: parseCsv(presetAvatarHashesRaw).map((h) => h.toLowerCase()),
+          ocrEnabled,
+          ocrTimeoutMinutes: Math.max(0, ocrTimeoutMinutes),
+          ocrScanTrustedMembers,
         },
       });
     }),

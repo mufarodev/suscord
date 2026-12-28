@@ -156,6 +156,11 @@ export const policyStatusContainer = (policy: TrustPolicy): ContainerBuilder => 
         ? policy.allowedDomains.map((d) => `\`${d}\``).join(", ")
         : "None"
     }`,
+    `**Scam Image OCR:** ${
+      policy.ocrEnabled
+        ? `Enabled (timeout: ${policy.ocrTimeoutMinutes > 0 ? `${policy.ocrTimeoutMinutes}m` : "off"}, trusted scan: ${policy.ocrScanTrustedMembers ? "on" : "off"})`
+        : "Disabled"
+    }`,
   ].join("\n");
 
   return new ContainerBuilder()

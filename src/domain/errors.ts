@@ -20,3 +20,9 @@ export class MessageSearchError extends Schema.TaggedError<MessageSearchError>()
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}
+
+export class OcrError extends Schema.TaggedError<OcrError>()("OcrError", {
+  url: Schema.String,
+  reason: Schema.String,
+  cause: Schema.optional(Schema.Defect()),
+}) {}

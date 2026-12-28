@@ -24,6 +24,9 @@ const basePolicy: TrustPolicy = {
   autoModEnabled: true,
   allowedDomains: DEFAULT_ALLOWED_DOMAINS,
   presetAvatarHashes: [],
+  ocrEnabled: true,
+  ocrTimeoutMinutes: 60,
+  ocrScanTrustedMembers: true,
 };
 
 const baseInput = (overrides: Partial<TrustEvaluationInput> = {}): TrustEvaluationInput => ({
