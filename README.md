@@ -28,6 +28,8 @@ Keep **Embed Links** and **Attach Files** disabled on `@everyone`, and enable th
 | `/suscord status` | Manage Server | Show active environment policy |
 | `/suscord automod-sync` | Manage Server | Sync the managed Discord AutoMod rule |
 | `/suscord panel` | Manage Server | Post a "Check / Claim Trusted Role" button in the current channel |
+| `Whitelist Link` *(Message menu)* | Manage Server | Add a link/domain from a message to the AutoMod allow list |
+| `Blacklist Link` *(Message menu)* | Manage Server | Remove a link/domain from the AutoMod allow list and block it in the keyword filter |
 
 ## Discord setup
 

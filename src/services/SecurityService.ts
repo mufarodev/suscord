@@ -45,6 +45,69 @@ const isHardDisqualified = (member: GuildMember, policy: TrustPolicy, nowMs: num
   member.flags.has(GuildMemberFlags.AutomodQuarantinedUsernameOrGuildNickname) ||
   member.flags.has(GuildMemberFlags.AutoModQuarantinedGuildTag);
 
+const describeMemberChanges = (
+  oldMember: GuildMember | PartialGuildMember,
+  newMember: GuildMember,
+): ReadonlyArray<string> => {
+  if (oldMember.partial) {
+    return ["uncached — prior state unavailable"];
+  }
+
+  const changes: Array<string> = [];
+
+  if (oldMember.pending !== newMember.pending) {
+    changes.push(`screening (${oldMember.pending ? "pending" : "verified"} → ${newMember.pending ? "pending" : "verified"})`);
+  }
+
+  if (oldMember.premiumSinceTimestamp !== newMember.premiumSinceTimestamp) {
+    changes.push(newMember.premiumSinceTimestamp !== null ? "boost (started)" : "boost (ended)");
+  }
+
+  if (
+    oldMember.communicationDisabledUntilTimestamp !==
+    newMember.communicationDisabledUntilTimestamp
+  ) {
+    if (newMember.communicationDisabledUntilTimestamp !== null) {
+      const unix = Math.floor(newMember.communicationDisabledUntilTimestamp / 1000);
+      changes.push(`timeout (until <t:${unix}:R>)`);
+    } else {
+      changes.push("timeout (cleared)");
+    }
+  }
+
+  if (oldMember.flags.bitfield !== newMember.flags.bitfield) {
+    const oldFlags = new Set(oldMember.flags.toArray());
+    const newFlags = new Set(newMember.flags.toArray());
+    const flagDiffs: Array<string> = [];
+    for (const flag of newFlags) {
+      if (!oldFlags.has(flag)) flagDiffs.push(`+${flag}`);
+    }
+    for (const flag of oldFlags) {
+      if (!newFlags.has(flag)) flagDiffs.push(`-${flag}`);
+    }
+    changes.push(flagDiffs.length > 0 ? `flags (${flagDiffs.join(", ")})` : "flags");
+  }
+
+  const oldRoles = oldMember.roles.cache;
+  const newRoles = newMember.roles.cache;
+  const roleDiffs: Array<string> = [];
+  for (const roleId of newRoles.keys()) {
+    if (roleId !== newMember.guild.id && !oldRoles.has(roleId)) {
+      roleDiffs.push(`+<@&${roleId}>`);
+    }
+  }
+  for (const roleId of oldRoles.keys()) {
+    if (roleId !== newMember.guild.id && !newRoles.has(roleId)) {
+      roleDiffs.push(`-<@&${roleId}>`);
+    }
+  }
+  if (roleDiffs.length > 0) {
+    changes.push(`roles (${roleDiffs.join(", ")})`);
+  }
+
+  return changes;
+};
+
 const extractEvaluationBase = (member: GuildMember, policy: TrustPolicy, nowMs: number) => ({
   policy,
   accountCreatedAtMs: member.user.createdTimestamp,
@@ -132,7 +195,7 @@ export class SecurityService extends Context.Service<
     ) => Effect.Effect<TrustEvaluation>;
     readonly syncMemberJIT: (
       member: GuildMember,
-      options?: { readonly force?: boolean },
+      options?: { readonly force?: boolean; readonly trigger?: string },
     ) => Effect.Effect<"promoted" | "demoted" | "unchanged", DiscordApiError>;
     readonly handleMemberAdd: (member: GuildMember) => Effect.Effect<void, DiscordApiError>;
     readonly handleMemberUpdate: (
@@ -234,12 +297,13 @@ export class SecurityService extends Context.Service<
 
       const syncMemberJIT = Effect.fn("SecurityService.syncMemberJIT")(function* (
         member: GuildMember,
-        options?: { readonly force?: boolean },
+        options?: { readonly force?: boolean; readonly trigger?: string },
       ) {
         if (member.user.bot || isStaffMember(member)) {
           return "unchanged" as const;
         }
 
+        const trigger = options?.trigger ?? "unknown";
         const nowMs = yield* Clock.currentTimeMillis;
         const key = `${member.guild.id}:${member.id}`;
         const hasTrustedRole = member.roles.cache.has(policy.trustedRoleId);
@@ -268,7 +332,12 @@ export class SecurityService extends Context.Service<
           recheckAfter.delete(key);
           if (!added) return "unchanged" as const;
 
+          yield* Effect.logInfo(
+            `Promoted ${member.user.tag} (${member.id}) in ${member.guild.id} via ${trigger}: ${evaluation.reason}`,
+          );
+
           const fields: Array<readonly [string, string]> = [
+            ["Trigger", trigger],
             ["Rule", evaluation.reason],
             ["Account Age", `${evaluation.factors.accountAgeDays}d`],
             ["Server Tenure", `${evaluation.factors.serverTenureDays}d`],
@@ -299,6 +368,10 @@ export class SecurityService extends Context.Service<
           );
           if (!removed) return "unchanged" as const;
 
+          yield* Effect.logInfo(
+            `Demoted ${member.user.tag} (${member.id}) in ${member.guild.id} via ${trigger}: ${evaluation.reason}`,
+          );
+
           yield* sendModLog(
             member.guild,
             policy.logChannelId,
@@ -306,7 +379,10 @@ export class SecurityService extends Context.Service<
               accentColor: Colors.Orange,
               title: "Trusted Role Removed",
               summary: `<@${member.id}> (\`${member.user.tag}\`) lost <@&${policy.trustedRoleId}>.`,
-              fields: [["Reason", evaluation.reason]],
+              fields: [
+                ["Trigger", trigger],
+                ["Reason", evaluation.reason],
+              ],
               timestampMs: nowMs,
             }),
           );
@@ -408,7 +484,7 @@ export class SecurityService extends Context.Service<
           );
         }
 
-        yield* syncMemberJIT(member, { force: true });
+        yield* syncMemberJIT(member, { force: true, trigger: "GuildMemberAdd" });
       });
 
       const handleMemberUpdate = Effect.fn("SecurityService.handleMemberUpdate")(function* (
@@ -417,17 +493,14 @@ export class SecurityService extends Context.Service<
       ) {
         if (newMember.user.bot) return;
 
-        const relevantChange =
-          oldMember.pending !== newMember.pending ||
-          oldMember.premiumSinceTimestamp !== newMember.premiumSinceTimestamp ||
-          oldMember.communicationDisabledUntilTimestamp !==
-            newMember.communicationDisabledUntilTimestamp ||
-          oldMember.flags.bitfield !== newMember.flags.bitfield ||
-          oldMember.roles.cache.size !== newMember.roles.cache.size;
+        const changes = describeMemberChanges(oldMember, newMember);
+        if (changes.length === 0) return;
 
-        if (!relevantChange) return;
         recheckAfter.delete(`${newMember.guild.id}:${newMember.id}`);
-        yield* syncMemberJIT(newMember, { force: true });
+        yield* syncMemberJIT(newMember, {
+          force: true,
+          trigger: `GuildMemberUpdate (${changes.join("; ")})`,
+        });
       });
 
       const grantTrust = Effect.fn("SecurityService.grantTrust")(function* ({
@@ -521,7 +594,7 @@ export class SecurityService extends Context.Service<
           );
         }
         recheckAfter.delete(`${member.guild.id}:${member.id}`);
-        yield* syncMemberJIT(member, { force: true });
+        yield* syncMemberJIT(member, { force: true, trigger: `/trust reset (<@${actorId}>)` });
         return yield* evaluateMember(member, { includeMessageCount: true, bypassCache: true });
       });
 

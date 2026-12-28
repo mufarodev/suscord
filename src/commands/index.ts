@@ -1,28 +1,39 @@
 import {
+  ApplicationCommandType,
   type ButtonInteraction,
   type ChatInputCommandInteraction,
   Colors,
   type ContainerBuilder,
+  ContextMenuCommandBuilder,
+  type MessageContextMenuCommandInteraction,
   MessageFlags,
   PermissionFlagsBits,
   REST,
   Routes,
   SlashCommandBuilder,
+  type StringSelectMenuInteraction,
 } from "discord.js";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { AppConfig } from "../config.ts";
+import { extractLinkTargets, type LinkListAction } from "../domain/automod.ts";
 import { DiscordApiError } from "../domain/errors.ts";
 import { AutoModService } from "../services/AutoModService.ts";
 import { SecurityService } from "../services/SecurityService.ts";
 import {
+  AUTOMOD_LINK_SELECT_PREFIX,
   CLAIM_TRUST_BUTTON_ID,
   claimPanelContainer,
+  linkListUpdateContainer,
+  linkSelectionContainer,
   noticeContainer,
   policyStatusContainer,
   trustStatusContainer,
 } from "../ui/components.ts";
+
+export const WHITELIST_LINK_COMMAND_NAME = "Whitelist Link";
+export const BLACKLIST_LINK_COMMAND_NAME = "Blacklist Link";
 
 export const commandDefinitions = [
   new SlashCommandBuilder()
@@ -80,6 +91,16 @@ export const commandDefinitions = [
         .setName("panel")
         .setDescription("Post a 1-click 'Check / Claim Trusted Role' button in this channel"),
     ),
+
+  new ContextMenuCommandBuilder()
+    .setName(WHITELIST_LINK_COMMAND_NAME)
+    .setType(ApplicationCommandType.Message)
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+
+  new ContextMenuCommandBuilder()
+    .setName(BLACKLIST_LINK_COMMAND_NAME)
+    .setType(ApplicationCommandType.Message)
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
 ];
 
 export const registerSlashCommands = Effect.gen(function* () {
@@ -107,13 +128,17 @@ export const registerSlashCommands = Effect.gen(function* () {
 
   yield* Effect.logInfo(
     Option.isSome(config.guildId)
-      ? `Registered ${body.length} slash commands to guild ${config.guildId.value}`
-      : `Registered ${body.length} global slash commands`,
+      ? `Registered ${body.length} application commands to guild ${config.guildId.value}`
+      : `Registered ${body.length} global application commands`,
   );
 });
 
 const replyContainer = (
-  interaction: ChatInputCommandInteraction | ButtonInteraction,
+  interaction:
+    | ChatInputCommandInteraction
+    | ButtonInteraction
+    | MessageContextMenuCommandInteraction
+    | StringSelectMenuInteraction,
   container: ContainerBuilder,
 ) =>
   Effect.tryPromise({
@@ -155,7 +180,10 @@ export const handleButtonInteraction = Effect.fn("commands.handleButtonInteracti
     catch: (cause) => new DiscordApiError({ operation: "guild.members.fetch", cause }),
   });
 
-  const outcome = yield* security.syncMemberJIT(member, { force: true });
+  const outcome = yield* security.syncMemberJIT(member, {
+    force: true,
+    trigger: "Claim Button",
+  });
   const evaluation = yield* security.evaluateMember(member, { includeMessageCount: true });
 
   yield* replyContainer(
@@ -195,7 +223,10 @@ export const handleSlashCommand = Effect.fn("commands.handleSlashCommand")(funct
         catch: (cause) => new DiscordApiError({ operation: "guild.members.fetch", cause }),
       });
 
-      const outcome = yield* security.syncMemberJIT(member, { force: true });
+      const outcome = yield* security.syncMemberJIT(member, {
+        force: true,
+        trigger: `/trust check (<@${interaction.user.id}>)`,
+      });
       const evaluation = yield* security.evaluateMember(member, {
         includeMessageCount: true,
       });
@@ -333,4 +364,146 @@ export const handleSlashCommand = Effect.fn("commands.handleSlashCommand")(funct
       );
     }
   }
+});
+
+const applyAutoModLinkAction = Effect.fn("commands.applyAutoModLinkAction")(function* (input: {
+  readonly interaction: MessageContextMenuCommandInteraction | StringSelectMenuInteraction;
+  readonly action: LinkListAction;
+  readonly targets: ReadonlyArray<string>;
+}) {
+  const { interaction, action, targets } = input;
+  const guild = interaction.guild;
+  if (!guild) return;
+
+  const autoMod = yield* AutoModService;
+  const security = yield* SecurityService;
+
+  const result = yield* autoMod
+    .updateLinkList({
+      guild,
+      policy: security.policy,
+      targets,
+      action,
+      actorId: interaction.user.id,
+    })
+    .pipe(Effect.result);
+
+  if (result._tag === "Failure") {
+    yield* replyContainer(
+      interaction,
+      noticeContainer(Colors.Red, "AutoMod Update Failed", result.failure.reason),
+    );
+    return;
+  }
+
+  yield* replyContainer(
+    interaction,
+    linkListUpdateContainer({
+      action,
+      ruleName: result.success.rule.name,
+      applied: result.success.applied,
+      alreadySet: result.success.alreadySet,
+      limitReached: result.success.limitReached,
+    }),
+  );
+});
+
+export const handleMessageContextMenuCommand = Effect.fn(
+  "commands.handleMessageContextMenuCommand",
+)(function* (interaction: MessageContextMenuCommandInteraction) {
+  const action: LinkListAction | null =
+    interaction.commandName === WHITELIST_LINK_COMMAND_NAME
+      ? "whitelist"
+      : interaction.commandName === BLACKLIST_LINK_COMMAND_NAME
+        ? "blacklist"
+        : null;
+
+  if (!action) return;
+
+  if (!interaction.guild) {
+    yield* replyContainer(
+      interaction,
+      noticeContainer(Colors.Red, "Server Only", "This command can only be used inside a server."),
+    );
+    return;
+  }
+
+  if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
+    yield* replyContainer(
+      interaction,
+      noticeContainer(
+        Colors.Red,
+        "Permission Denied",
+        "You need the **Manage Server** permission to modify AutoMod link rules.",
+      ),
+    );
+    return;
+  }
+
+  const embedUrls = interaction.targetMessage.embeds
+    .values()
+    .map((embed) => embed.url)
+    .filter((url): url is string => url !== null)
+    .toArray();
+
+  const targets = extractLinkTargets(interaction.targetMessage.content, embedUrls);
+
+  if (targets.length === 0) {
+    yield* replyContainer(
+      interaction,
+      noticeContainer(
+        Colors.Yellow,
+        "No Links Found",
+        "No valid links or domains were found in that message.",
+      ),
+    );
+    return;
+  }
+
+  if (targets.length > 1) {
+    yield* replyContainer(interaction, linkSelectionContainer(action, targets));
+    return;
+  }
+
+  yield* Effect.tryPromise({
+    try: () => interaction.deferReply({ flags: MessageFlags.Ephemeral }),
+    catch: (cause) => new DiscordApiError({ operation: "interaction.deferReply", cause }),
+  });
+
+  yield* applyAutoModLinkAction({ interaction, action, targets });
+});
+
+export const handleStringSelectMenu = Effect.fn("commands.handleStringSelectMenu")(function* (
+  interaction: StringSelectMenuInteraction,
+) {
+  if (!interaction.customId.startsWith(AUTOMOD_LINK_SELECT_PREFIX)) return;
+
+  const suffix = interaction.customId.slice(AUTOMOD_LINK_SELECT_PREFIX.length);
+  const action: LinkListAction | null =
+    suffix === "whitelist" ? "whitelist" : suffix === "blacklist" ? "blacklist" : null;
+
+  if (!action || !interaction.guild) return;
+
+  if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
+    yield* replyContainer(
+      interaction,
+      noticeContainer(
+        Colors.Red,
+        "Permission Denied",
+        "You need the **Manage Server** permission to modify AutoMod link rules.",
+      ),
+    );
+    return;
+  }
+
+  yield* Effect.tryPromise({
+    try: () => interaction.deferUpdate(),
+    catch: (cause) => new DiscordApiError({ operation: "interaction.deferUpdate", cause }),
+  });
+
+  yield* applyAutoModLinkAction({
+    interaction,
+    action,
+    targets: interaction.values,
+  });
 });

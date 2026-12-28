@@ -7,11 +7,15 @@ import {
   type GuildMember,
   SeparatorBuilder,
   SeparatorSpacingSize,
+  StringSelectMenuBuilder,
+  StringSelectMenuOptionBuilder,
   TextDisplayBuilder,
 } from "discord.js";
+import type { LinkListAction } from "../domain/automod.ts";
 import type { TrustEvaluation, TrustPolicy } from "../domain/trust.ts";
 
 export const CLAIM_TRUST_BUTTON_ID = "suscord:claim-trust";
+export const AUTOMOD_LINK_SELECT_PREFIX = "suscord:automod-link:";
 
 export const noticeContainer = (accentColor: number, title: string, body: string): ContainerBuilder =>
   new ContainerBuilder()
@@ -186,3 +190,87 @@ export const claimPanelContainer = (): ContainerBuilder =>
           .setStyle(ButtonStyle.Primary),
       ),
     );
+
+export const linkSelectionContainer = (
+  action: LinkListAction,
+  targets: ReadonlyArray<string>,
+): ContainerBuilder => {
+  const isWhitelist = action === "whitelist";
+  const limitedTargets = targets.slice(0, 25);
+  const verb = isWhitelist ? "Whitelist" : "Blacklist";
+
+  return new ContainerBuilder()
+    .setAccentColor(isWhitelist ? Colors.Green : Colors.Red)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `### ${verb} Links in AutoMod\nMultiple links were found in this message. Select one or more targets to ${verb.toLowerCase()}.`,
+      ),
+    )
+    .addSeparatorComponents(
+      new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true),
+    )
+    .addActionRowComponents(
+      new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
+        new StringSelectMenuBuilder()
+          .setCustomId(`${AUTOMOD_LINK_SELECT_PREFIX}${action}`)
+          .setPlaceholder(`Select link(s) to ${verb.toLowerCase()}`)
+          .setMinValues(1)
+          .setMaxValues(limitedTargets.length)
+          .addOptions(
+            limitedTargets.map((target) =>
+              new StringSelectMenuOptionBuilder().setLabel(target).setValue(target),
+            ),
+          ),
+      ),
+    );
+};
+
+export const linkListUpdateContainer = (input: {
+  readonly action: LinkListAction;
+  readonly ruleName: string;
+  readonly applied: ReadonlyArray<string>;
+  readonly alreadySet: ReadonlyArray<string>;
+  readonly limitReached: boolean;
+}): ContainerBuilder => {
+  const isWhitelist = input.action === "whitelist";
+  const verb = isWhitelist ? "Whitelisted" : "Blacklisted";
+  const listName = isWhitelist ? "allow list" : "keyword filter";
+  const lines: Array<string> = [];
+
+  if (input.applied.length > 0) {
+    lines.push(
+      `**${verb}:** ${input.applied.map((target) => `\`${target}\``).join(", ")}`,
+    );
+  }
+  if (input.alreadySet.length > 0) {
+    lines.push(
+      `**Already in ${listName}:** ${input.alreadySet.map((target) => `\`${target}\``).join(", ")}`,
+    );
+  }
+  if (input.limitReached) {
+    lines.push(
+      `**Limit reached:** Discord's AutoMod ${listName} limit was reached; some entries could not be added.`,
+    );
+  }
+  if (lines.length === 0) {
+    lines.push("No valid link targets were updated.");
+  }
+
+  return new ContainerBuilder()
+    .setAccentColor(
+      input.limitReached
+        ? Colors.Orange
+        : input.applied.length > 0
+          ? isWhitelist
+            ? Colors.Green
+            : Colors.Red
+          : Colors.Blurple,
+    )
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`### AutoMod ${verb}\nRule: **${input.ruleName}**`),
+    )
+    .addSeparatorComponents(
+      new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small).setDivider(true),
+    )
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join("\n")));
+};

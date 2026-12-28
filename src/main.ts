@@ -13,7 +13,9 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import {
   handleButtonInteraction,
+  handleMessageContextMenuCommand,
   handleSlashCommand,
+  handleStringSelectMenu,
   registerSlashCommands,
 } from "./commands/index.ts";
 import { AppConfig } from "./config.ts";
@@ -68,7 +70,11 @@ const program = Effect.gen(function* () {
       yield* autoMod
         .syncUntrustedLinkRule(guild, config.policy)
         .pipe(
-          Effect.catch((err) => Effect.logWarning(`Startup AutoMod sync failed: ${err.reason}`)),
+          Effect.catch((err) =>
+            Effect.logWarning(
+              `Startup AutoMod sync failed: ${err.reason} (${String(err.cause)})`,
+            ),
+          ),
         );
     }
   }
@@ -78,26 +84,34 @@ const program = Effect.gen(function* () {
       const onMessageCreate = (message: Message) => {
         if (!message.guild || !message.member || message.author.bot) return;
         runFork(
-          security.syncMemberJIT(message.member).pipe(
-            Effect.catch((err) =>
-              Effect.logWarning(
-                `JIT sync error on MessageCreate (${message.author.id}): ${String(err)}`,
+          security
+            .syncMemberJIT(message.member, {
+              trigger: `MessageCreate (<#${message.channelId}>)`,
+            })
+            .pipe(
+              Effect.catch((err) =>
+                Effect.logWarning(
+                  `JIT sync error on MessageCreate (${message.author.id}): ${String(err)}`,
+                ),
               ),
             ),
-          ),
         );
       };
 
       const onVoiceStateUpdate = (_oldState: VoiceState, newState: VoiceState) => {
         if (!newState.channelId || !newState.member || newState.member.user.bot) return;
         runFork(
-          security.syncMemberJIT(newState.member).pipe(
-            Effect.catch((err) =>
-              Effect.logWarning(
-                `JIT sync error on VoiceStateUpdate (${newState.member?.id}): ${String(err)}`,
+          security
+            .syncMemberJIT(newState.member, {
+              trigger: `VoiceStateUpdate (<#${newState.channelId}>)`,
+            })
+            .pipe(
+              Effect.catch((err) =>
+                Effect.logWarning(
+                  `JIT sync error on VoiceStateUpdate (${newState.member?.id}): ${String(err)}`,
+                ),
               ),
             ),
-          ),
         );
       };
 
@@ -151,6 +165,32 @@ const program = Effect.gen(function* () {
             handleButtonInteraction(interaction).pipe(
               Effect.catch((err) =>
                 Effect.logError(`Error handling button ${interaction.customId}: ${String(err)}`),
+              ),
+            ),
+          );
+          return;
+        }
+
+        if (interaction.isMessageContextMenuCommand()) {
+          runFork(
+            handleMessageContextMenuCommand(interaction).pipe(
+              Effect.catch((err) =>
+                Effect.logError(
+                  `Error handling context menu "${interaction.commandName}": ${String(err)}`,
+                ),
+              ),
+            ),
+          );
+          return;
+        }
+
+        if (interaction.isStringSelectMenu()) {
+          runFork(
+            handleStringSelectMenu(interaction).pipe(
+              Effect.catch((err) =>
+                Effect.logError(
+                  `Error handling select menu ${interaction.customId}: ${String(err)}`,
+                ),
               ),
             ),
           );
