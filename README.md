@@ -17,7 +17,7 @@ Keep **Embed Links** and **Attach Files** disabled on `@everyone`, and enable th
 - **Just-in-time evaluation:** checks members on activity (`MessageCreate`, `VoiceStateUpdate`), `GuildMemberAdd`, `GuildMemberUpdate`, `/trust check`, or a claim button posted via `/suscord panel`. Does not bulk-fetch guild members.
 - **Optional AutoMod rule:** when `AUTOMOD_ENABLED=true`, syncs a Discord AutoMod keyword rule blocking unapproved links while exempting the trusted and bypass roles.
 - **Scam Image OCR:** when `OCR_ENABLED=true`, scans image/GIF attachments, embed images/thumbnails, direct media links, forwarded attachments, and message edits (`MessageCreate` + `MessageUpdate`) with offline Tesseract OCR to detect MrBeast/crypto-casino giveaway scam images, deleting the message, revoking trust, optionally timing out the account, and logging to `LOG_CHANNEL_ID`.
-- **Risky Link/Attachment Auto-Delete:** when `RISKY_MESSAGE_DELETE_ENABLED=true`, deletes messages (including forwarded content/attachments) on `MessageCreate` and `MessageUpdate` whenever a member with the `risky` role (case-insensitive, or pinned via `RISKY_ROLE_ID`) sends any link or attachment, logging to `LOG_CHANNEL_ID`.
+- **Risky Link/Attachment Auto-Delete:** when `RISKY_MESSAGE_DELETE_ENABLED=true`, deletes messages (including forwarded content/attachments) on `MessageCreate` and `MessageUpdate` whenever a member with the `risky` role (case-insensitive, or pinned via `RISKY_ROLE_ID`) sends any link or attachment, logging to `LOG_CHANNEL_ID`. Use `/risky add <user> [duration] [reason]` to assign the role permanently or for a specified duration (persisted in `RISKY_EXPIRATIONS_PATH`, defaulting to `data/risky-expirations.json`, and mounted on a Docker volume in `alchemy.run.ts`).
 
 ## Commands
 
@@ -27,6 +27,9 @@ Keep **Embed Links** and **Attach Files** disabled on `@everyone`, and enable th
 | `/trust grant <user> [reason]` | Moderate Members | Grant the trusted role and clear the revoked role |
 | `/trust revoke <user> [reason]` | Moderate Members | Remove the trusted role and assign the revoked role |
 | `/trust reset <user>` | Moderate Members | Clear the revoked role and re-evaluate |
+| `/risky add <user> [duration] [reason]` | Moderate Members | Assign the risky role permanently or temporarily (e.g. `30m`, `6h`, `7d`, `1d12h`) |
+| `/risky remove <user> [reason]` | Moderate Members | Remove the risky role and cancel any pending expiration |
+| `/risky status <user>` | Moderate Members | Show whether a member has the risky role and when it expires |
 | `/suscord status` | Manage Server | Show active environment policy |
 | `/suscord automod-sync` | Manage Server | Sync the managed Discord AutoMod rule |
 | `/suscord panel` | Manage Server | Post a "Check / Claim Trusted Role" button in the current channel |

@@ -19,6 +19,7 @@ import * as Redacted from "effect/Redacted";
 import { AppConfig } from "../config.ts";
 import { extractLinkTargets, type LinkListAction } from "../domain/automod.ts";
 import { DiscordApiError } from "../domain/errors.ts";
+import { formatRiskyDuration, parseRiskyDuration } from "../domain/riskyMessage.ts";
 import { AutoModService } from "../services/AutoModService.ts";
 import { SecurityService } from "../services/SecurityService.ts";
 import {
@@ -71,6 +72,42 @@ export const commandDefinitions = [
         .setDescription("Remove Trust Revoked role and re-evaluate deterministically (Staff)")
         .addUserOption((opt) =>
           opt.setName("user").setDescription("Member to reset").setRequired(true),
+        ),
+    ),
+
+  new SlashCommandBuilder()
+    .setName("risky")
+    .setDescription("Assign, inspect, or remove the Risky role (permanent or timed) (Staff)")
+    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
+    .addSubcommand((sub) =>
+      sub
+        .setName("add")
+        .setDescription("Assign the Risky role to a member permanently or for a duration")
+        .addUserOption((opt) =>
+          opt.setName("user").setDescription("Member to mark as risky").setRequired(true),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("duration")
+            .setDescription("Optional duration (e.g. 30m, 6h, 7d, 1d12h). Omit for permanent."),
+        )
+        .addStringOption((opt) => opt.setName("reason").setDescription("Optional reason")),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("remove")
+        .setDescription("Remove the Risky role from a member and cancel any expiry timer")
+        .addUserOption((opt) =>
+          opt.setName("user").setDescription("Member to unmark").setRequired(true),
+        )
+        .addStringOption((opt) => opt.setName("reason").setDescription("Optional reason")),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("status")
+        .setDescription("Check whether a member has the Risky role and when it expires")
+        .addUserOption((opt) =>
+          opt.setName("user").setDescription("Member to inspect").setRequired(true),
         ),
     ),
 
@@ -290,6 +327,148 @@ export const handleSlashCommand = Effect.fn("commands.handleSlashCommand")(funct
           Colors.Blurple,
           "Trust Override Reset",
           `Reset trust override for <@${member.id}>.\nCurrent status: **${evaluation.isTrusted ? "Trusted" : "Untrusted"}** (${evaluation.reason}).`,
+        ),
+      );
+      return;
+    }
+  }
+
+  if (interaction.commandName === "risky") {
+    if (!hasStaffPermission(interaction)) {
+      yield* replyContainer(
+        interaction,
+        noticeContainer(
+          Colors.Red,
+          "Permission Denied",
+          "You need the **Moderate Members** permission to manage the Risky role.",
+        ),
+      );
+      return;
+    }
+
+    const sub = interaction.options.getSubcommand(true);
+    const targetUser = interaction.options.getUser("user", true);
+    const member = yield* Effect.tryPromise({
+      try: () => guild.members.fetch(targetUser.id),
+      catch: (cause) => new DiscordApiError({ operation: "guild.members.fetch", cause }),
+    });
+
+    if (sub === "add") {
+      const durationRaw = interaction.options.getString("duration");
+      const reason = interaction.options.getString("reason");
+      let durationMs: number | null = null;
+
+      if (durationRaw !== null && durationRaw.trim().length > 0) {
+        const parsed = parseRiskyDuration(durationRaw);
+        if (!parsed.ok) {
+          yield* replyContainer(
+            interaction,
+            noticeContainer(Colors.Red, "Invalid Duration", parsed.error),
+          );
+          return;
+        }
+        durationMs = parsed.kind === "temporary" ? parsed.durationMs : null;
+      }
+
+      const result = yield* security.assignRiskyRole({
+        member,
+        actorId: interaction.user.id,
+        durationMs,
+        reason,
+      });
+
+      if (!result.ok) {
+        yield* replyContainer(
+          interaction,
+          noticeContainer(Colors.Red, "Risky Role Not Found", result.reason),
+        );
+        return;
+      }
+
+      const expiryLine =
+        result.expiresAtMs !== null
+          ? `Expires <t:${Math.floor(result.expiresAtMs / 1_000)}:R> (<t:${Math.floor(result.expiresAtMs / 1_000)}:f>)`
+          : "Duration: **Permanent**";
+
+      yield* replyContainer(
+        interaction,
+        noticeContainer(
+          Colors.Orange,
+          result.alreadyHadRole ? "Risky Role Updated" : "Risky Role Assigned",
+          `${result.alreadyHadRole ? "Updated" : "Assigned"} <@&${result.roleId}> for <@${member.id}>.\n${expiryLine}${durationMs !== null ? ` (${formatRiskyDuration(durationMs)})` : ""}`,
+        ),
+      );
+      return;
+    }
+
+    if (sub === "remove") {
+      const reason = interaction.options.getString("reason");
+      const result = yield* security.removeRiskyRole({
+        member,
+        actorId: interaction.user.id,
+        reason,
+      });
+
+      if (!result.ok) {
+        yield* replyContainer(
+          interaction,
+          noticeContainer(Colors.Red, "Risky Role Not Found", result.reason),
+        );
+        return;
+      }
+
+      const message = result.removed
+        ? `Removed <@&${result.roleId}> from <@${member.id}>.`
+        : result.clearedTimer
+          ? `<@${member.id}> did not have <@&${result.roleId}>, but a pending expiry timer was cleared.`
+          : `<@${member.id}> does not have <@&${result.roleId}>.`;
+
+      yield* replyContainer(
+        interaction,
+        noticeContainer(Colors.Green, "Risky Role Removed", message),
+      );
+      return;
+    }
+
+    if (sub === "status") {
+      const status = yield* security.getRiskyRoleStatus(member);
+      if (status.roleId === null) {
+        yield* replyContainer(
+          interaction,
+          noticeContainer(
+            Colors.Yellow,
+            "Risky Role Not Found",
+            policy.riskyRoleId
+              ? `Configured risky role <@&${policy.riskyRoleId}> was not found in this server.`
+              : "No role named `risky` was found in this server.",
+          ),
+        );
+        return;
+      }
+
+      if (!status.hasRole) {
+        yield* replyContainer(
+          interaction,
+          noticeContainer(
+            Colors.Blurple,
+            "Risky Role Status",
+            `<@${member.id}> does not currently have <@&${status.roleId}>.`,
+          ),
+        );
+        return;
+      }
+
+      const expiryText =
+        status.expiresAtMs !== null
+          ? `Expires <t:${Math.floor(status.expiresAtMs / 1_000)}:R> (<t:${Math.floor(status.expiresAtMs / 1_000)}:f>).`
+          : "Duration: **Permanent** (or assigned outside Suscord).";
+
+      yield* replyContainer(
+        interaction,
+        noticeContainer(
+          Colors.Orange,
+          "Risky Role Status",
+          `<@${member.id}> has <@&${status.roleId}>.\n${expiryText}`,
         ),
       );
       return;

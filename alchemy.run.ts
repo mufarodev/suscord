@@ -24,6 +24,7 @@ const OPTIONAL_ENV_KEYS = [
   "OCR_SCAN_TRUSTED_MEMBERS",
   "RISKY_MESSAGE_DELETE_ENABLED",
   "RISKY_ROLE_ID",
+  "RISKY_EXPIRATIONS_PATH",
   "LOG_LEVEL",
 ] as const;
 
@@ -62,12 +63,15 @@ export default Alchemy.Stack(
       }
     }
 
+    const dataVolume = yield* Docker.Volume("Data");
+
     const container = yield* Docker.Container("Bot", {
       image,
       restart: "unless-stopped",
       memory: "512m",
       stopTimeout: "15 seconds",
       environment: Object.fromEntries(entries),
+      volumes: [{ hostPath: dataVolume.name, containerPath: "/app/data" }],
       start: true,
     });
 

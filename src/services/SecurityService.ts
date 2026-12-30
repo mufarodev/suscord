@@ -1,6 +1,10 @@
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import {
+  type Client,
   Colors,
   type ContainerBuilder,
+  DiscordAPIError,
   type Guild,
   type GuildMember,
   GuildMemberFlags,
@@ -8,6 +12,7 @@ import {
   MessageFlags,
   type PartialGuildMember,
   PermissionFlagsBits,
+  type Role,
 } from "discord.js";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -16,7 +21,13 @@ import * as Layer from "effect/Layer";
 import { AppConfig } from "../config.ts";
 import { analyzeJoinSignals } from "../domain/altDetection.ts";
 import { DiscordApiError } from "../domain/errors.ts";
-import { checkRiskyMessage } from "../domain/riskyMessage.ts";
+import {
+  checkRiskyMessage,
+  findRiskyRole,
+  formatRiskyDuration,
+  parseRiskyExpirationsJson,
+  serializeRiskyExpirationsJson,
+} from "../domain/riskyMessage.ts";
 import {
   evaluateTrust,
   shouldFetchMessageCount,
@@ -33,6 +44,47 @@ const TIME_RECHECK_CAP_MS = 60 * 60 * 1000;
 const MAX_COOLDOWN_ENTRIES = 10_000;
 const AVATAR_CLUSTER_WINDOW_MS = 24 * 60 * 60 * 1000;
 const MAX_AVATAR_CLUSTER_HASHES = 500;
+const MAX_EXPIRE_ATTEMPTS = 3;
+const RISKY_MANUAL_REMOVAL_GRACE_MS = 5_000;
+
+interface RiskyExpirationEntry {
+  readonly guildId: string;
+  readonly userId: string;
+  readonly roleId: string;
+  readonly expiresAtMs: number;
+  readonly assignedAtMs: number;
+  readonly attempts: number;
+}
+
+export type AssignRiskyRoleResult =
+  | {
+      readonly ok: true;
+      readonly roleId: string;
+      readonly alreadyHadRole: boolean;
+      readonly expiresAtMs: number | null;
+    }
+  | { readonly ok: false; readonly reason: string };
+
+export type RemoveRiskyRoleResult =
+  | {
+      readonly ok: true;
+      readonly roleId: string;
+      readonly removed: boolean;
+      readonly clearedTimer: boolean;
+    }
+  | { readonly ok: false; readonly reason: string };
+
+export interface RiskyRoleStatus {
+  readonly roleId: string | null;
+  readonly hasRole: boolean;
+  readonly expiresAtMs: number | null;
+}
+
+const isNonRetryableDiscordCode = (code: string | number): boolean =>
+  code === 10007 || code === 10011 || code === 50013;
+
+const isMissingFileError = (err: Error): boolean =>
+  "code" in err && err.code === "ENOENT";
 
 const isStaffMember = (member: GuildMember): boolean =>
   member.permissions.has(PermissionFlagsBits.Administrator) ||
@@ -208,6 +260,20 @@ export class SecurityService extends Context.Service<
       message: Message,
       trigger: string,
     ) => Effect.Effect<boolean>;
+    readonly assignRiskyRole: (input: {
+      readonly member: GuildMember;
+      readonly actorId: string;
+      readonly durationMs: number | null;
+      readonly reason: string | null;
+    }) => Effect.Effect<AssignRiskyRoleResult, DiscordApiError>;
+    readonly removeRiskyRole: (input: {
+      readonly member: GuildMember;
+      readonly actorId: string;
+      readonly reason: string | null;
+    }) => Effect.Effect<RemoveRiskyRoleResult, DiscordApiError>;
+    readonly getRiskyRoleStatus: (member: GuildMember) => Effect.Effect<RiskyRoleStatus>;
+    readonly loadRiskyExpirations: (client: Client<true>) => Effect.Effect<void>;
+    readonly sweepExpiredRiskyRoles: (client: Client<true>) => Effect.Effect<void>;
     readonly grantTrust: (input: {
       readonly member: GuildMember;
       readonly actorId: string;
@@ -232,6 +298,8 @@ export class SecurityService extends Context.Service<
       const inviteTracker = yield* InviteTrackerService;
       const policy = config.policy;
       const recheckAfter = new Map<string, number>();
+      const riskyExpirations = new Map<string, RiskyExpirationEntry>();
+      let persistChain: Promise<void> = Promise.resolve();
       const recentJoinAvatars = new Map<
         string,
         Array<{ readonly userId: string; readonly joinedAtMs: number }>
@@ -493,16 +561,172 @@ export class SecurityService extends Context.Service<
         yield* syncMemberJIT(member, { force: true, trigger: "GuildMemberAdd" });
       });
 
+      const persistRiskyExpirations = (): Effect.Effect<void> => {
+        const snapshot = [...riskyExpirations.values()].map((entry) => ({
+          guildId: entry.guildId,
+          userId: entry.userId,
+          roleId: entry.roleId,
+          expiresAtMs: entry.expiresAtMs,
+          assignedAtMs: entry.assignedAtMs,
+        }));
+        const filePath = config.riskyExpirationsPath;
+        const payload = serializeRiskyExpirationsJson(snapshot);
+
+        const nextWrite = persistChain.then(async () => {
+          await mkdir(dirname(filePath), { recursive: true });
+          const tmpPath = `${filePath}.tmp`;
+          await writeFile(tmpPath, payload, "utf8");
+          await rename(tmpPath, filePath);
+        });
+        persistChain = nextWrite.catch(() => undefined);
+
+        return Effect.tryPromise({
+          try: () => nextWrite,
+          catch: (cause) => cause,
+        }).pipe(
+          Effect.catch((err) =>
+            Effect.logWarning(`Failed to save risky expirations to ${filePath}: ${String(err)}`),
+          ),
+        );
+      };
+
+      const resolveGuildRiskyRole = (guild: Guild): Effect.Effect<Role | null> =>
+        Effect.gen(function* () {
+          const cached = findRiskyRole([...guild.roles.cache.values()], policy.riskyRoleId);
+          if (cached !== null) return cached;
+
+          return yield* Effect.tryPromise({
+            try: () => guild.roles.fetch(),
+            catch: (cause) => cause,
+          }).pipe(
+            Effect.map((roles) => findRiskyRole([...roles.values()], policy.riskyRoleId)),
+            Effect.catch(() => Effect.succeed(null)),
+          );
+        });
+
+      const missingRiskyRoleReason = (): string =>
+        policy.riskyRoleId
+          ? `Configured risky role <@&${policy.riskyRoleId}> (\`${policy.riskyRoleId}\`) was not found in this server.`
+          : `No role named \`risky\` was found in this server. Create one or set \`RISKY_ROLE_ID\`.`;
+
+      const expireRiskyEntry = Effect.fn("SecurityService.expireRiskyEntry")(function* (
+        guild: Guild,
+        entry: RiskyExpirationEntry,
+        trigger: string,
+      ) {
+        const key = `${entry.guildId}:${entry.userId}`;
+        const current = riskyExpirations.get(key);
+        if (current === undefined || current.expiresAtMs !== entry.expiresAtMs) {
+          return false;
+        }
+
+        const fetched = yield* Effect.tryPromise({
+          try: () => guild.members.fetch(entry.userId),
+          catch: (cause) => cause,
+        }).pipe(Effect.result);
+
+        if (fetched._tag === "Failure") {
+          const latest = riskyExpirations.get(key);
+          if (latest === undefined || latest.expiresAtMs !== entry.expiresAtMs) return false;
+          if (
+            (fetched.failure instanceof DiscordAPIError &&
+              isNonRetryableDiscordCode(fetched.failure.code)) ||
+            latest.attempts + 1 >= MAX_EXPIRE_ATTEMPTS
+          ) {
+            riskyExpirations.delete(key);
+            yield* persistRiskyExpirations();
+            yield* Effect.logWarning(
+              `Cleared expired risky timer for ${entry.userId} in ${guild.id} after fetch error: ${String(fetched.failure)}`,
+            );
+          } else {
+            riskyExpirations.set(key, { ...latest, attempts: latest.attempts + 1 });
+          }
+          return false;
+        }
+
+        const member = fetched.success;
+        const latestBeforeRemove = riskyExpirations.get(key);
+        if (
+          latestBeforeRemove === undefined ||
+          latestBeforeRemove.expiresAtMs !== entry.expiresAtMs
+        ) {
+          return false;
+        }
+
+        if (!member.roles.cache.has(entry.roleId)) {
+          riskyExpirations.delete(key);
+          yield* persistRiskyExpirations();
+          return false;
+        }
+
+        const removed = yield* removeRole(
+          member,
+          entry.roleId,
+          "Suscord: temporary risky role expired",
+        ).pipe(Effect.result);
+
+        if (removed._tag === "Failure") {
+          const latest = riskyExpirations.get(key);
+          if (latest === undefined || latest.expiresAtMs !== entry.expiresAtMs) return false;
+          if (
+            (removed.failure.cause instanceof DiscordAPIError &&
+              isNonRetryableDiscordCode(removed.failure.cause.code)) ||
+            latest.attempts + 1 >= MAX_EXPIRE_ATTEMPTS
+          ) {
+            riskyExpirations.delete(key);
+            yield* persistRiskyExpirations();
+          } else {
+            riskyExpirations.set(key, { ...latest, attempts: latest.attempts + 1 });
+          }
+          yield* Effect.logWarning(
+            `Failed to remove expired risky role from ${member.id} in ${guild.id}: ${String(removed.failure.cause)}`,
+          );
+          return false;
+        }
+
+        riskyExpirations.delete(key);
+        yield* persistRiskyExpirations();
+        if (!removed.success) return false;
+
+        const nowMs = yield* Clock.currentTimeMillis;
+        yield* Effect.logInfo(
+          `Expired risky role for ${member.user.tag} (${member.id}) in ${guild.id} via ${trigger}`,
+        );
+
+        yield* sendModLog(
+          guild,
+          policy.logChannelId,
+          logContainer({
+            accentColor: Colors.Green,
+            title: "Risky Role Expired",
+            summary: `Removed <@&${entry.roleId}> from <@${member.id}> (\`${member.user.tag}\`).`,
+            fields: [["Trigger", trigger]],
+            timestampMs: nowMs,
+          }),
+        );
+        return true;
+      });
+
       const handleMemberUpdate = Effect.fn("SecurityService.handleMemberUpdate")(function* (
         oldMember: GuildMember | PartialGuildMember,
         newMember: GuildMember,
       ) {
         if (newMember.user.bot) return;
 
+        const key = `${newMember.guild.id}:${newMember.id}`;
+        const trackedRisky = riskyExpirations.get(key);
+        if (trackedRisky !== undefined && !newMember.roles.cache.has(trackedRisky.roleId)) {
+          const nowMs = yield* Clock.currentTimeMillis;
+          if (trackedRisky.assignedAtMs < nowMs - RISKY_MANUAL_REMOVAL_GRACE_MS) {
+            riskyExpirations.delete(key);
+            yield* persistRiskyExpirations();
+          }
+        }
+
         const changes = describeMemberChanges(oldMember, newMember);
         if (changes.length === 0) return;
 
-        recheckAfter.delete(`${newMember.guild.id}:${newMember.id}`);
+        recheckAfter.delete(key);
         yield* syncMemberJIT(newMember, {
           force: true,
           trigger: `GuildMemberUpdate (${changes.join("; ")})`,
@@ -526,6 +750,13 @@ export class SecurityService extends Context.Service<
           }).pipe(Effect.catch(() => Effect.succeed(null))));
 
         if (member === null) {
+          return false;
+        }
+
+        const nowMs = yield* Clock.currentTimeMillis;
+        const trackedRisky = riskyExpirations.get(`${guild.id}:${member.id}`);
+        if (trackedRisky !== undefined && nowMs >= trackedRisky.expiresAtMs) {
+          yield* expireRiskyEntry(guild, trackedRisky, `Message (<#${message.channelId}>)`);
           return false;
         }
 
@@ -567,7 +798,6 @@ export class SecurityService extends Context.Service<
           return false;
         }
 
-        const nowMs = yield* Clock.currentTimeMillis;
         let deleted = false;
         if (message.deletable) {
           deleted = yield* Effect.tryPromise({
@@ -625,6 +855,226 @@ export class SecurityService extends Context.Service<
 
         return deleted;
       });
+
+      const assignRiskyRole = Effect.fn("SecurityService.assignRiskyRole")(function* ({
+        member,
+        actorId,
+        durationMs,
+        reason,
+      }: {
+        readonly member: GuildMember;
+        readonly actorId: string;
+        readonly durationMs: number | null;
+        readonly reason: string | null;
+      }) {
+        const role = yield* resolveGuildRiskyRole(member.guild);
+        if (role === null) {
+          return { ok: false as const, reason: missingRiskyRoleReason() };
+        }
+
+        const nowMs = yield* Clock.currentTimeMillis;
+        const expiresAtMs = durationMs === null ? null : nowMs + durationMs;
+        const auditReason =
+          durationMs !== null
+            ? `Suscord: risky role for ${formatRiskyDuration(durationMs)} by ${actorId}${reason ? ` (${reason})` : ""}`
+            : `Suscord: risky role (permanent) by ${actorId}${reason ? ` (${reason})` : ""}`;
+        const alreadyHadRole = member.roles.cache.has(role.id);
+
+        if (!alreadyHadRole) {
+          yield* ensureRole(member, role.id, auditReason);
+        }
+
+        const key = `${member.guild.id}:${member.id}`;
+        if (expiresAtMs !== null) {
+          riskyExpirations.set(key, {
+            guildId: member.guild.id,
+            userId: member.id,
+            roleId: role.id,
+            expiresAtMs,
+            assignedAtMs: nowMs,
+            attempts: 0,
+          });
+          yield* persistRiskyExpirations();
+        } else if (riskyExpirations.delete(key)) {
+          yield* persistRiskyExpirations();
+        }
+
+        const expiresUnix = expiresAtMs !== null ? Math.floor(expiresAtMs / 1_000) : null;
+        const fields: Array<readonly [string, string]> = [
+          ["By", `<@${actorId}>`],
+          ["Duration", durationMs !== null ? formatRiskyDuration(durationMs) : "Permanent"],
+        ];
+        if (expiresUnix !== null) {
+          fields.push(["Expires", `<t:${expiresUnix}:R> (<t:${expiresUnix}:f>)`]);
+        }
+        fields.push(["Reason", reason ?? "No reason provided"]);
+
+        yield* sendModLog(
+          member.guild,
+          policy.logChannelId,
+          logContainer({
+            accentColor: Colors.Orange,
+            title: alreadyHadRole ? "Risky Role Updated" : "Risky Role Assigned",
+            summary: `<@${member.id}> (\`${member.user.tag}\`) ${alreadyHadRole ? "updated" : "received"} <@&${role.id}>.`,
+            fields,
+            timestampMs: nowMs,
+          }),
+        );
+
+        return {
+          ok: true as const,
+          roleId: role.id,
+          alreadyHadRole,
+          expiresAtMs,
+        };
+      });
+
+      const removeRiskyRole = Effect.fn("SecurityService.removeRiskyRole")(function* ({
+        member,
+        actorId,
+        reason,
+      }: {
+        readonly member: GuildMember;
+        readonly actorId: string;
+        readonly reason: string | null;
+      }) {
+        const role = yield* resolveGuildRiskyRole(member.guild);
+        if (role === null) {
+          return { ok: false as const, reason: missingRiskyRoleReason() };
+        }
+
+        const key = `${member.guild.id}:${member.id}`;
+        const clearedTimer = riskyExpirations.delete(key);
+        if (clearedTimer) {
+          yield* persistRiskyExpirations();
+        }
+        const removed = yield* removeRole(
+          member,
+          role.id,
+          `Suscord: risky role removed by ${actorId}${reason ? ` (${reason})` : ""}`,
+        );
+
+        if (removed) {
+          const nowMs = yield* Clock.currentTimeMillis;
+          yield* sendModLog(
+            member.guild,
+            policy.logChannelId,
+            logContainer({
+              accentColor: Colors.Green,
+              title: "Risky Role Removed",
+              summary: `<@${member.id}> (\`${member.user.tag}\`) had <@&${role.id}> removed by <@${actorId}>.`,
+              fields: [["Reason", reason ?? "No reason provided"]],
+              timestampMs: nowMs,
+            }),
+          );
+        }
+
+        return {
+          ok: true as const,
+          roleId: role.id,
+          removed,
+          clearedTimer,
+        };
+      });
+
+      const getRiskyRoleStatus = Effect.fn("SecurityService.getRiskyRoleStatus")(function* (
+        member: GuildMember,
+      ) {
+        const role = yield* resolveGuildRiskyRole(member.guild);
+        if (role === null) {
+          return { roleId: null, hasRole: false, expiresAtMs: null };
+        }
+
+        const hasRole = member.roles.cache.has(role.id);
+        const tracked = riskyExpirations.get(`${member.guild.id}:${member.id}`);
+        if (!hasRole) {
+          if (tracked !== undefined) {
+            riskyExpirations.delete(`${member.guild.id}:${member.id}`);
+            yield* persistRiskyExpirations();
+          }
+          return { roleId: role.id, hasRole: false, expiresAtMs: null };
+        }
+
+        return {
+          roleId: role.id,
+          hasRole: true,
+          expiresAtMs: tracked?.roleId === role.id ? tracked.expiresAtMs : null,
+        };
+      });
+
+      const loadRiskyExpirations = Effect.fn("SecurityService.loadRiskyExpirations")(function* (
+        client: Client<true>,
+      ) {
+        const filePath = config.riskyExpirationsPath;
+        const rawResult = yield* Effect.tryPromise({
+          try: () => readFile(filePath, "utf8"),
+          catch: (cause) => cause,
+        }).pipe(Effect.result);
+
+        if (rawResult._tag === "Failure") {
+          if (rawResult.failure instanceof Error && isMissingFileError(rawResult.failure)) {
+            return;
+          }
+          yield* Effect.logWarning(
+            `Failed to read risky expirations file ${filePath}: ${String(rawResult.failure)}`,
+          );
+          return;
+        }
+
+        const decoded = yield* parseRiskyExpirationsJson(rawResult.success).pipe(Effect.result);
+        if (decoded._tag === "Failure") {
+          yield* Effect.logWarning(
+            `Ignoring invalid risky expirations file ${filePath}: ${String(decoded.failure)}`,
+          );
+          return;
+        }
+
+        for (const item of decoded.success.entries) {
+          riskyExpirations.set(`${item.guildId}:${item.userId}`, {
+            guildId: item.guildId,
+            userId: item.userId,
+            roleId: item.roleId,
+            expiresAtMs: item.expiresAtMs,
+            assignedAtMs: item.assignedAtMs,
+            attempts: 0,
+          });
+        }
+
+        yield* Effect.logInfo(
+          `Loaded ${decoded.success.entries.length} temporary risky role timer(s) from ${filePath}`,
+        );
+
+        yield* sweepExpiredRiskyRoles(client);
+      });
+
+      const sweepExpiredRiskyRoles = Effect.fn("SecurityService.sweepExpiredRiskyRoles")(
+        function* (client: Client<true>) {
+          if (riskyExpirations.size === 0) return;
+
+          const nowMs = yield* Clock.currentTimeMillis;
+          const due: Array<RiskyExpirationEntry> = [];
+          for (const entry of riskyExpirations.values()) {
+            if (nowMs >= entry.expiresAtMs) {
+              due.push(entry);
+            }
+          }
+
+          let removedOrphan = false;
+          for (const entry of due) {
+            const guild = client.guilds.cache.get(entry.guildId);
+            if (!guild) {
+              riskyExpirations.delete(`${entry.guildId}:${entry.userId}`);
+              removedOrphan = true;
+              continue;
+            }
+            yield* expireRiskyEntry(guild, entry, "Expiration Timer");
+          }
+
+          if (removedOrphan) {
+            yield* persistRiskyExpirations();
+          }
+        },
+      );
 
       const grantTrust = Effect.fn("SecurityService.grantTrust")(function* ({
         member,
@@ -728,6 +1178,11 @@ export class SecurityService extends Context.Service<
         handleMemberAdd,
         handleMemberUpdate,
         handleRiskyMessage,
+        assignRiskyRole,
+        removeRiskyRole,
+        getRiskyRoleStatus,
+        loadRiskyExpirations,
+        sweepExpiredRiskyRoles,
         grantTrust,
         revokeTrust,
         resetTrust,

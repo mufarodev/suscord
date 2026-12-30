@@ -35,6 +35,7 @@ export class AppConfig extends Context.Service<
     readonly discordClientId: string;
     readonly guildId: Option.Option<string>;
     readonly logLevel: string;
+    readonly riskyExpirationsPath: string;
     readonly policy: TrustPolicy;
   }
 >()("suscord/config/AppConfig") {
@@ -87,12 +88,16 @@ export class AppConfig extends Context.Service<
       const riskyMessageDeleteEnabled = yield* Config.Boolean(
         "RISKY_MESSAGE_DELETE_ENABLED",
       ).pipe(Config.withDefault(true));
+      const riskyExpirationsPath = yield* Config.String("RISKY_EXPIRATIONS_PATH").pipe(
+        Config.withDefault("data/risky-expirations.json"),
+      );
 
       return AppConfig.of({
         discordToken,
         discordClientId,
         guildId,
         logLevel,
+        riskyExpirationsPath: riskyExpirationsPath.trim() || "data/risky-expirations.json",
         policy: {
           trustedRoleId: trustedRoleId.trim(),
           revokedRoleId: Option.getOrNull(revokedRoleId),

@@ -14,6 +14,7 @@ ENV LOG_LEVEL=info
 COPY --from=deps --chown=bun:bun /app/node_modules ./node_modules
 COPY --chown=bun:bun package.json tsconfig.json ./
 COPY --chown=bun:bun src ./src
+RUN mkdir -p /app/data && chown bun:bun /app/data
 
 USER bun
 

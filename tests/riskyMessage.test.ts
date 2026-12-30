@@ -1,7 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import * as Effect from "effect/Effect";
 import {
   checkRiskyMessage,
+  findRiskyRole,
+  formatRiskyDuration,
   hasRiskyRole,
+  parseRiskyDuration,
+  parseRiskyExpirationsJson,
+  serializeRiskyExpirationsJson,
   type RiskyMessageCheckInput,
 } from "../src/domain/riskyMessage.ts";
 
@@ -137,5 +143,94 @@ describe("checkRiskyMessage", () => {
 
     expect(result.hasLink).toBe(false);
     expect(result.shouldDelete).toBe(false);
+  });
+});
+
+describe("findRiskyRole", () => {
+  test("returns the matching role object or null", () => {
+    expect(findRiskyRole([memberRole, riskyRole], null)).toEqual(riskyRole);
+    expect(findRiskyRole([memberRole], null)).toBeNull();
+    expect(findRiskyRole([memberRole, riskyRole], memberRole.id)).toEqual(memberRole);
+  });
+});
+
+describe("parseRiskyDuration", () => {
+  test("parses permanent keywords", () => {
+    for (const raw of ["permanent", "PERM", " forever ", "indefinite", "none"]) {
+      expect(parseRiskyDuration(raw)).toEqual({ ok: true, kind: "permanent" });
+    }
+  });
+
+  test("parses single and compound durations", () => {
+    expect(parseRiskyDuration("30s")).toEqual({ ok: true, kind: "temporary", durationMs: 30_000 });
+    expect(parseRiskyDuration("15m")).toEqual({
+      ok: true,
+      kind: "temporary",
+      durationMs: 15 * 60_000,
+    });
+    expect(parseRiskyDuration("6 hours")).toEqual({
+      ok: true,
+      kind: "temporary",
+      durationMs: 6 * 3_600_000,
+    });
+    expect(parseRiskyDuration("1d12h30m")).toEqual({
+      ok: true,
+      kind: "temporary",
+      durationMs: 86_400_000 + 12 * 3_600_000 + 30 * 60_000,
+    });
+    expect(parseRiskyDuration("1w 2 days")).toEqual({
+      ok: true,
+      kind: "temporary",
+      durationMs: 9 * 86_400_000,
+    });
+  });
+
+  test("rejects empty, invalid, too-short, and too-long durations", () => {
+    expect(parseRiskyDuration("").ok).toBe(false);
+    expect(parseRiskyDuration("   ").ok).toBe(false);
+    expect(parseRiskyDuration("abc").ok).toBe(false);
+    expect(parseRiskyDuration("2h extra").ok).toBe(false);
+    expect(parseRiskyDuration("-1d").ok).toBe(false);
+    expect(parseRiskyDuration("2x").ok).toBe(false);
+    expect(parseRiskyDuration("5s").ok).toBe(false);
+    expect(parseRiskyDuration("0m").ok).toBe(false);
+    expect(parseRiskyDuration("366d").ok).toBe(false);
+  });
+});
+
+describe("formatRiskyDuration", () => {
+  test("formats durations cleanly", () => {
+    expect(formatRiskyDuration(45_000)).toBe("45s");
+    expect(formatRiskyDuration(90 * 60_000)).toBe("1h 30m");
+    expect(formatRiskyDuration(9 * 86_400_000 + 3_600_000)).toBe("1w 2d 1h");
+  });
+});
+
+describe("risky expirations JSON store", () => {
+  test("round-trips serialized entries through schema validation", async () => {
+    const entries = [
+      {
+        guildId: "111",
+        userId: "222",
+        roleId: "333",
+        expiresAtMs: 1_800_000_000_000,
+        assignedAtMs: 1_799_000_000_000,
+      },
+    ];
+    const json = serializeRiskyExpirationsJson(entries);
+    const parsed = await Effect.runPromise(parseRiskyExpirationsJson(json));
+    expect(parsed).toEqual({ version: 1, entries });
+  });
+
+  test("rejects malformed or wrong-version JSON payloads", async () => {
+    const badVersion = await Effect.runPromise(
+      parseRiskyExpirationsJson(JSON.stringify({ version: 2, entries: [] })).pipe(Effect.result),
+    );
+    expect(badVersion._tag).toBe("Failure");
+
+    const badJson = await Effect.runPromise(
+      parseRiskyExpirationsJson("{not-json").pipe(Effect.result),
+    );
+    expect(badJson._tag).toBe("Failure");
   });
 });

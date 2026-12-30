@@ -74,6 +74,22 @@ const program = Effect.gen(function* () {
     { concurrency: 2 },
   );
 
+  yield* security.loadRiskyExpirations(client);
+
+  yield* Effect.forkScoped(
+    Effect.forever(
+      Effect.sleep("15 seconds").pipe(
+        Effect.andThen(
+          security.sweepExpiredRiskyRoles(client).pipe(
+            Effect.catch((err) =>
+              Effect.logWarning(`Risky role expiration sweep error: ${String(err)}`),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+
   if (Option.isSome(config.guildId)) {
     const guild = client.guilds.cache.get(config.guildId.value);
     if (guild) {
