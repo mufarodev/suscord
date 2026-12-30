@@ -27,6 +27,8 @@ const basePolicy: TrustPolicy = {
   ocrEnabled: true,
   ocrTimeoutMinutes: 60,
   ocrScanTrustedMembers: true,
+  riskyMessageDeleteEnabled: true,
+  riskyRoleId: null,
 };
 
 const baseInput = (overrides: Partial<TrustEvaluationInput> = {}): TrustEvaluationInput => ({

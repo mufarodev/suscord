@@ -48,6 +48,7 @@ export class AppConfig extends Context.Service<
 
       const trustedRoleId = yield* Config.String("TRUSTED_ROLE_ID");
       const revokedRoleId = yield* optionalNonEmpty("REVOKED_ROLE_ID");
+      const riskyRoleId = yield* optionalNonEmpty("RISKY_ROLE_ID");
       const logChannelId = yield* optionalNonEmpty("LOG_CHANNEL_ID");
       const bypassRolesRaw = yield* Config.String("BYPASS_ROLE_IDS").pipe(Config.withDefault(""));
       const allowedDomainsRaw = yield* Config.String("ALLOWED_DOMAINS").pipe(
@@ -83,6 +84,9 @@ export class AppConfig extends Context.Service<
       const ocrScanTrustedMembers = yield* Config.Boolean("OCR_SCAN_TRUSTED_MEMBERS").pipe(
         Config.withDefault(true),
       );
+      const riskyMessageDeleteEnabled = yield* Config.Boolean(
+        "RISKY_MESSAGE_DELETE_ENABLED",
+      ).pipe(Config.withDefault(true));
 
       return AppConfig.of({
         discordToken,
@@ -106,6 +110,8 @@ export class AppConfig extends Context.Service<
           ocrEnabled,
           ocrTimeoutMinutes: Math.max(0, ocrTimeoutMinutes),
           ocrScanTrustedMembers,
+          riskyMessageDeleteEnabled,
+          riskyRoleId: Option.getOrNull(riskyRoleId),
         },
       });
     }),

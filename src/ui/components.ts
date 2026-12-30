@@ -161,6 +161,11 @@ export const policyStatusContainer = (policy: TrustPolicy): ContainerBuilder => 
         ? `Enabled (timeout: ${policy.ocrTimeoutMinutes > 0 ? `${policy.ocrTimeoutMinutes}m` : "off"}, trusted scan: ${policy.ocrScanTrustedMembers ? "on" : "off"})`
         : "Disabled"
     }`,
+    `**Risky Link/Attachment Delete:** ${
+      policy.riskyMessageDeleteEnabled
+        ? `Enabled (${policy.riskyRoleId ? `<@&${policy.riskyRoleId}>` : 'role named "risky"'})`
+        : "Disabled"
+    }`,
   ].join("\n");
 
   return new ContainerBuilder()

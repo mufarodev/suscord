@@ -110,17 +110,30 @@ const program = Effect.gen(function* () {
           );
         }
 
-        if (config.policy.ocrEnabled) {
+        if (config.policy.riskyMessageDeleteEnabled || config.policy.ocrEnabled) {
+          const trigger = `MessageCreate (<#${message.channelId}>)`;
           runFork(
-            scamOcr
-              .scanMessage(message, `MessageCreate (<#${message.channelId}>)`)
-              .pipe(
-                Effect.catch((err) =>
-                  Effect.logWarning(
-                    `OCR scan error on MessageCreate (${message.id}): ${String(err)}`,
+            Effect.gen(function* () {
+              const deleted = config.policy.riskyMessageDeleteEnabled
+                ? yield* security.handleRiskyMessage(message, trigger).pipe(
+                    Effect.catch((err) =>
+                      Effect.logWarning(
+                        `Risky message check error on MessageCreate (${message.id}): ${String(err)}`,
+                      ).pipe(Effect.as(false)),
+                    ),
+                  )
+                : false;
+
+              if (!deleted && config.policy.ocrEnabled) {
+                yield* scamOcr.scanMessage(message, trigger).pipe(
+                  Effect.catch((err) =>
+                    Effect.logWarning(
+                      `OCR scan error on MessageCreate (${message.id}): ${String(err)}`,
+                    ),
                   ),
-                ),
-              ),
+                );
+              }
+            }),
           );
         }
       };
@@ -129,7 +142,12 @@ const program = Effect.gen(function* () {
         _oldMessage: Message | PartialMessage,
         newMessage: Message | PartialMessage,
       ) => {
-        if (!config.policy.ocrEnabled || !newMessage.guild) return;
+        if (
+          (!config.policy.ocrEnabled && !config.policy.riskyMessageDeleteEnabled) ||
+          !newMessage.guild
+        ) {
+          return;
+        }
         runFork(
           Effect.gen(function* () {
             const resolved = newMessage.partial
@@ -141,14 +159,30 @@ const program = Effect.gen(function* () {
 
             if (resolved === null || resolved.author.bot) return;
 
-            yield* scamOcr.scanMessage(
-              resolved,
-              `MessageUpdate (<#${resolved.channelId}>)`,
-            );
+            const trigger = `MessageUpdate (<#${resolved.channelId}>)`;
+            const deleted = config.policy.riskyMessageDeleteEnabled
+              ? yield* security.handleRiskyMessage(resolved, trigger).pipe(
+                  Effect.catch((err) =>
+                    Effect.logWarning(
+                      `Risky message check error on MessageUpdate (${resolved.id}): ${String(err)}`,
+                    ).pipe(Effect.as(false)),
+                  ),
+                )
+              : false;
+
+            if (!deleted && config.policy.ocrEnabled) {
+              yield* scamOcr.scanMessage(resolved, trigger).pipe(
+                Effect.catch((err) =>
+                  Effect.logWarning(
+                    `OCR scan error on MessageUpdate (${resolved.id}): ${String(err)}`,
+                  ),
+                ),
+              );
+            }
           }).pipe(
             Effect.catch((err) =>
               Effect.logWarning(
-                `OCR scan error on MessageUpdate (${newMessage.id}): ${String(err)}`,
+                `Message check error on MessageUpdate (${newMessage.id}): ${String(err)}`,
               ),
             ),
           ),

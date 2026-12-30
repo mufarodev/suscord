@@ -28,7 +28,7 @@ export class DiscordClient extends Context.Service<
             GatewayIntentBits.AutoModerationConfiguration,
             GatewayIntentBits.AutoModerationExecution,
           ];
-          if (config.policy.ocrEnabled) {
+          if (config.policy.ocrEnabled || config.policy.riskyMessageDeleteEnabled) {
             intents.push(GatewayIntentBits.MessageContent);
           }
 

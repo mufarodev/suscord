@@ -17,6 +17,7 @@ Keep **Embed Links** and **Attach Files** disabled on `@everyone`, and enable th
 - **Just-in-time evaluation:** checks members on activity (`MessageCreate`, `VoiceStateUpdate`), `GuildMemberAdd`, `GuildMemberUpdate`, `/trust check`, or a claim button posted via `/suscord panel`. Does not bulk-fetch guild members.
 - **Optional AutoMod rule:** when `AUTOMOD_ENABLED=true`, syncs a Discord AutoMod keyword rule blocking unapproved links while exempting the trusted and bypass roles.
 - **Scam Image OCR:** when `OCR_ENABLED=true`, scans image/GIF attachments, embed images/thumbnails, direct media links, forwarded attachments, and message edits (`MessageCreate` + `MessageUpdate`) with offline Tesseract OCR to detect MrBeast/crypto-casino giveaway scam images, deleting the message, revoking trust, optionally timing out the account, and logging to `LOG_CHANNEL_ID`.
+- **Risky Link/Attachment Auto-Delete:** when `RISKY_MESSAGE_DELETE_ENABLED=true`, deletes messages (including forwarded content/attachments) on `MessageCreate` and `MessageUpdate` whenever a member with the `risky` role (case-insensitive, or pinned via `RISKY_ROLE_ID`) sends any link or attachment, logging to `LOG_CHANNEL_ID`.
 
 ## Commands
 
@@ -35,10 +36,10 @@ Keep **Embed Links** and **Attach Files** disabled on `@everyone`, and enable th
 ## Discord setup
 
 1. Enable **Server Members Intent** in the Discord Developer Portal.
-2. Enable **Message Content Intent** if `OCR_ENABLED=true` or `MIN_MESSAGES > 0` (required for reading message attachments/embeds/links and Discord's Guild Message Search endpoint).
+2. Enable **Message Content Intent** if `OCR_ENABLED=true`, `RISKY_MESSAGE_DELETE_ENABLED=true`, or `MIN_MESSAGES > 0` (required for reading message attachments/embeds/links and Discord's Guild Message Search endpoint).
 3. Invite the bot with `bot` and `applications.commands` scopes and these permissions:
    - `Manage Roles` (bot role must sit above the trusted and revoked roles)
-   - `Manage Messages` (to delete OCR-detected scam messages)
+   - `Manage Messages` (to delete risky or OCR-detected scam messages)
    - `Moderate Members` (optional, for `OCR_TIMEOUT_MINUTES > 0`)
    - `Read Message History` (if `MIN_MESSAGES > 0`)
    - `Manage Guild` (only if `AUTOMOD_ENABLED=true`)

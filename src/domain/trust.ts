@@ -23,6 +23,8 @@ export interface TrustPolicy {
   readonly ocrEnabled: boolean;
   readonly ocrTimeoutMinutes: number;
   readonly ocrScanTrustedMembers: boolean;
+  readonly riskyMessageDeleteEnabled: boolean;
+  readonly riskyRoleId: string | null;
 }
 
 export interface TrustEvaluationInput {

@@ -4,6 +4,7 @@ import {
   type Guild,
   type GuildMember,
   GuildMemberFlags,
+  type Message,
   MessageFlags,
   type PartialGuildMember,
   PermissionFlagsBits,
@@ -15,6 +16,7 @@ import * as Layer from "effect/Layer";
 import { AppConfig } from "../config.ts";
 import { analyzeJoinSignals } from "../domain/altDetection.ts";
 import { DiscordApiError } from "../domain/errors.ts";
+import { checkRiskyMessage } from "../domain/riskyMessage.ts";
 import {
   evaluateTrust,
   shouldFetchMessageCount,
@@ -202,6 +204,10 @@ export class SecurityService extends Context.Service<
       oldMember: GuildMember | PartialGuildMember,
       newMember: GuildMember,
     ) => Effect.Effect<void, DiscordApiError>;
+    readonly handleRiskyMessage: (
+      message: Message,
+      trigger: string,
+    ) => Effect.Effect<boolean>;
     readonly grantTrust: (input: {
       readonly member: GuildMember;
       readonly actorId: string;
@@ -503,6 +509,123 @@ export class SecurityService extends Context.Service<
         });
       });
 
+      const handleRiskyMessage = Effect.fn("SecurityService.handleRiskyMessage")(function* (
+        message: Message,
+        trigger: string,
+      ) {
+        if (!policy.riskyMessageDeleteEnabled || !message.guild || message.author.bot) {
+          return false;
+        }
+
+        const guild = message.guild;
+        const member =
+          message.member ??
+          (yield* Effect.tryPromise({
+            try: () => guild.members.fetch(message.author.id),
+            catch: (cause) => cause,
+          }).pipe(Effect.catch(() => Effect.succeed(null))));
+
+        if (member === null) {
+          return false;
+        }
+
+        const embedUrls: Array<string> = [];
+        for (const embed of message.embeds) {
+          if (embed.url !== null) embedUrls.push(embed.url);
+          if (embed.image?.url) embedUrls.push(embed.image.url);
+          if (embed.thumbnail?.url) embedUrls.push(embed.thumbnail.url);
+        }
+
+        const forwardedContents: Array<string> = [];
+        let forwardedAttachmentCount = 0;
+        const forwardedEmbedUrls: Array<string> = [];
+        for (const snapshot of message.messageSnapshots.values()) {
+          if (snapshot.content.length > 0) forwardedContents.push(snapshot.content);
+          forwardedAttachmentCount += snapshot.attachments.size;
+          for (const embed of snapshot.embeds) {
+            if (embed.url !== null) forwardedEmbedUrls.push(embed.url);
+            if (embed.image?.url) forwardedEmbedUrls.push(embed.image.url);
+            if (embed.thumbnail?.url) forwardedEmbedUrls.push(embed.thumbnail.url);
+          }
+        }
+
+        const result = checkRiskyMessage({
+          content: message.content,
+          attachmentCount: message.attachments.size,
+          embedUrls,
+          forwardedContents,
+          forwardedAttachmentCount,
+          forwardedEmbedUrls,
+          memberRoles: [...member.roles.cache.values()].map((role) => ({
+            id: role.id,
+            name: role.name,
+          })),
+          riskyRoleId: policy.riskyRoleId,
+        });
+
+        if (!result.shouldDelete) {
+          return false;
+        }
+
+        const nowMs = yield* Clock.currentTimeMillis;
+        let deleted = false;
+        if (message.deletable) {
+          deleted = yield* Effect.tryPromise({
+            try: async () => {
+              await message.delete();
+              return true;
+            },
+            catch: (cause) => cause,
+          }).pipe(
+            Effect.catch((err) =>
+              Effect.logWarning(
+                `Failed to delete risky message ${message.id} in ${guild.id}: ${String(err)}`,
+              ).pipe(Effect.as(false)),
+            ),
+          );
+        }
+
+        const kind =
+          result.hasLink && result.hasAttachment
+            ? "link and attachment"
+            : result.hasAttachment
+              ? "attachment"
+              : "link";
+
+        yield* Effect.logWarning(
+          `Risky-role message ${deleted ? "deleted" : "flagged (not deletable)"} from ${message.author.tag} (${message.author.id}) in ${guild.id} via ${trigger}: ${kind}`,
+        );
+
+        const fields: Array<readonly [string, string]> = [
+          ["Trigger", trigger],
+          ["Detected", kind],
+          ["Action", deleted ? "Message deleted" : "Unable to delete (missing permission)"],
+        ];
+        if (result.links.length > 0) {
+          fields.push([
+            "Links",
+            result.links
+              .slice(0, 5)
+              .map((link) => `\`${link}\``)
+              .join(", "),
+          ]);
+        }
+
+        yield* sendModLog(
+          guild,
+          policy.logChannelId,
+          logContainer({
+            accentColor: Colors.Orange,
+            title: "Risky Role Message Deleted",
+            summary: `<@${message.author.id}> (\`${message.author.tag}\`) sent a ${kind} in <#${message.channelId}>.`,
+            fields,
+            timestampMs: nowMs,
+          }),
+        );
+
+        return deleted;
+      });
+
       const grantTrust = Effect.fn("SecurityService.grantTrust")(function* ({
         member,
         actorId,
@@ -604,6 +727,7 @@ export class SecurityService extends Context.Service<
         syncMemberJIT,
         handleMemberAdd,
         handleMemberUpdate,
+        handleRiskyMessage,
         grantTrust,
         revokeTrust,
         resetTrust,
